@@ -162,15 +162,29 @@ if(XSQL_STANDALONE)
         # configure error, so require both the target AND the paths.
         if(TARGET zlibstatic AND DEFINED XSQL_HTTPLIB_ZLIB_SOURCE_DIR
                              AND DEFINED XSQL_HTTPLIB_ZLIB_BINARY_DIR)
-            # APPEND, never overwrite: zlibstatic is a third-party FetchContent
-            # target shared with every other consumer in the build tree, and a
-            # plain set_property() would discard whatever zlib's own CMakeLists
-            # put there. We are only adding the INSTALL_INTERFACE view needed to
-            # make the exported target relocatable.
-            set_property(TARGET zlibstatic APPEND PROPERTY INTERFACE_INCLUDE_DIRECTORIES
+            # Wrap any raw build/source include dirs that upstream zlib v1.3.1
+            # placed on zlibstatic in $<BUILD_INTERFACE:...>, preserving any
+            # other entries, and append $<INSTALL_INTERFACE:...> so install(EXPORT)
+            # produces a relocatable target.
+            get_target_property(_xsql_zlib_inc zlibstatic INTERFACE_INCLUDE_DIRECTORIES)
+            set(_xsql_zlib_inc_fixed "")
+            if(_xsql_zlib_inc)
+                foreach(_dir IN LISTS _xsql_zlib_inc)
+                    if(_dir STREQUAL "${XSQL_HTTPLIB_ZLIB_SOURCE_DIR}" OR
+                       _dir STREQUAL "${XSQL_HTTPLIB_ZLIB_BINARY_DIR}")
+                        list(APPEND _xsql_zlib_inc_fixed "$<BUILD_INTERFACE:${_dir}>")
+                    else()
+                        list(APPEND _xsql_zlib_inc_fixed "${_dir}")
+                    endif()
+                endforeach()
+            endif()
+            list(APPEND _xsql_zlib_inc_fixed
                 "$<BUILD_INTERFACE:${XSQL_HTTPLIB_ZLIB_SOURCE_DIR}>"
                 "$<BUILD_INTERFACE:${XSQL_HTTPLIB_ZLIB_BINARY_DIR}>"
                 "$<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>")
+            list(REMOVE_DUPLICATES _xsql_zlib_inc_fixed)
+            set_target_properties(zlibstatic PROPERTIES
+                INTERFACE_INCLUDE_DIRECTORIES "${_xsql_zlib_inc_fixed}")
             list(APPEND XSQL_INSTALL_TARGETS zlibstatic)
             install(FILES
                 "${XSQL_HTTPLIB_ZLIB_SOURCE_DIR}/zlib.h"
