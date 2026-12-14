@@ -636,3 +636,84 @@ Contributors do not receive authority to grant license exceptions, private licen
 See the `LICENSE` examples/FAQ section for common allowed uses, including package-manager distribution, benchmarking, AI-generated tests and AI-assisted patch preparation for contribution-back work, and independent development.
 
 Third-party vendored dependencies remain under their own licenses; see [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES).
+
+### Bound HTTP queries and statement metadata
+
+An HTTP `script_executor` that forwards `ScriptOptions::parameters` to prepared
+queries can opt in with `http_query_server_config::bound_parameters = true`.
+`run_database_script` forwards those parameters to `Database::query` without
+interpolating values into SQL. `/status` advertises `xsql.bound-query.v1` in
+`query_protocols` only when a capable executor is configured. Send requests as
+buffered JSON:
+
+```json
+{"protocol":"xsql.bound-query.v1","sql":"SELECT ?1","params":[{"type":"int64","value":"9223372036854775807"}]}
+```
+
+Parameter types are `null` (no value field), `text`, `int64`, `float64` (each
+with a string `value`), and `blob` (with canonical padded `base64`). Floating
+point values must be finite. An empty parameter array still requests the bound
+protocol. The request must contain one SQL statement; comments and empty
+semicolon segments do not count. SQL containing NUL bytes, PRAGMAs (including
+`EXPLAIN` wrappers), streaming, other output formats, and `continue_on_error`
+are rejected before execution. Both direct database streaming helpers also
+reject supplied parameters before preparing SQL. Successful transport replies
+carry `request_protocol` so clients can verify the protocol was honored.
+
+`expected_source` is an optional opaque source token. Enable the matching config
+flag only when the application executor validates that token against its current
+source before preparing SQL. The shared database adapter does not interpret it.
+
+Buffered statement results can attach provider-owned JSON objects through
+`result.extensions.set("provider.effects.v1", object)`. Namespaces require a
+positive `.vN` suffix. The validated store permits at most 16 namespaces,
+64 KiB of serialized JSON, 16 levels, and 4096 nodes, and rejects invalid UTF-8
+and non-finite or non-JSON values. A rejected update preserves the previous
+metadata. Extensions are omitted when empty, survive failed statements, and
+round-trip through the buffered JSON parser.
+
+### Prepare-only statement inspection
+
+`Database::inspect_statement(sql, options)` returns a bounded authorizer trace
+of resolved table reads/writes, functions, and schema/control actions without
+stepping the statement. It keeps the installed write checks and preserves
+`Database::last_error()`. View and trigger origins are retained. NUL SQL,
+multiple statements and PRAGMAs (including `EXPLAIN` wrappers) are rejected
+before preparation.
+
+An optional `StatementAccessPolicy` permits named tables by schema and write
+verb, plus an explicit list of function names. An empty policy permits no table
+or function access. Schema/control actions are always denied by a policy.
+Only `complete == true` is a proof; errors, denial, unknown actions, exhausted
+bounds, or cooperative interruption leave an incomplete trace. `readonly` is
+SQLite's write flag and does not establish function purity.
+
+Inspection defaults to 64 KiB of SQL, 256 events, 64 KiB of trace text and a
+cooperative one-second deadline. It is **prepare-only**, not callback-free:
+virtual-table connection/planner callbacks, schema and collation callbacks,
+and constant functions in some SQLite builds may run during preparation.
+Applications requiring zero provider work must audit those callbacks, own
+function registration, and serialize the connection. A permitted function name
+does not prove builtin identity. The trace describes SQLite authorization
+events; trusted schema includes cached generated-column, CHECK, default and
+expression-index code, whose functions need not produce fresh authorization
+events on each prepare. Bound values are not evaluated by inspection;
+source-context and execution-time checks remain the application's responsibility.
+
+### Specialized SQLite modules
+
+C++ applications can use `Database::register_sqlite_module` to register a custom
+`sqlite3_module` without obtaining the database handle. The module structure and
+callbacks must remain valid for SQLite's lifetime. Ownership of the supplied
+context transfers on every call, including failure; its destructor runs after
+SQLite releases the registration. Create the concrete table through
+`Database::create_table`.
+
+The registration declares INSERT/DELETE support and writable column names for
+prepare-time write checks. Successful module connection/destruction callbacks
+must notify `detail::write_surface_connected` / `write_surface_destroyed` as the
+standard builders do. Callbacks enforce their own value/lifecycle constraints
+and must contain C++ exceptions. Native-effect callbacks also call
+`detail::note_vtab_write(db, true)` from `<xsql/vtable.hpp>`; service/cache controls
+that do not mutate their provider omit that counter. Prefer the standard table
+builders when they already express the required bounded read/write surface.

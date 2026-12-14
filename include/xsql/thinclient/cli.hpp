@@ -161,7 +161,7 @@ public:
                 }
                 args.bind_address = argv[i];
             }
-            else if (arg[0] == '-') {
+            else if (!arg.empty() && arg[0] == '-') {
                 error("Unknown option: " + arg);
                 return std::nullopt;
             }

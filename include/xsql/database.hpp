@@ -13,6 +13,7 @@
 #include "functions.hpp"
 #include "script.hpp"
 #include "statement.hpp"
+#include "statement_inspection.hpp"
 #include "status.hpp"
 
 #include <cstddef>
@@ -25,6 +26,7 @@
 #include <vector>
 
 struct sqlite3;
+struct sqlite3_module;
 
 namespace xsql {
 
@@ -180,6 +182,17 @@ public:
     bool register_and_create_table(const VTableDef& def);
     bool register_and_create_table(const VTableDef& def, const char* table_name);
 
+    // Register an application-owned SQLite module without exposing the database
+    // handle. Ownership of context transfers on every call, including failure;
+    // SQLite invokes destroy_context after all tables using it disconnect.
+    // Callbacks must not throw across SQLite's C ABI. Successful xCreate/xConnect
+    // must call detail::write_surface_connected; xDestroy must call
+    // detail::write_surface_destroyed, as the built-in modules do.
+    bool register_sqlite_module(const char* name, const sqlite3_module* module,
+                                void* context, void (*destroy_context)(void*),
+                                bool insertable = false, bool deletable = false,
+                                std::vector<std::string> writable_columns = {});
+
     template<typename... Defs>
     bool register_and_create_tables(Defs&... defs) {
         return (register_and_create_table(defs) && ...);
@@ -254,6 +267,15 @@ public:
     Statement prepare_statement(const std::string& sql);
     bool is_readonly_statement(const char* sql);
     bool is_readonly_statement(const std::string& sql);
+
+    // Prepare and finalize one statement without stepping it. Retains the
+    // installed write authorizer and preserves last_error(). Preparation can
+    // invoke virtual-table/schema/collation callbacks, and constant functions
+    // in some SQLite builds: these must be trusted
+    // and audited by a caller requiring zero provider work. Serialize access
+    // to this connection as for other Database operations.
+    StatementInspection inspect_statement(const std::string& sql,
+        const StatementInspectionOptions& options = {});
 
     Result query(const char* sql);
     Result query(const char* sql, const QueryOptions& options);

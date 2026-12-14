@@ -11,18 +11,22 @@
 #include <sqlite3.h>
 
 #include <algorithm>
+#include <array>
 #include <cerrno>
 #include <cctype>
+#include <charconv>
 #include <cmath>
-#include <locale>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <system_error>
-#include <iomanip>
 #include <limits>
 #include <memory>
 #include <sstream>
+#if !(defined(__cpp_lib_to_chars) && __cpp_lib_to_chars >= 201611L)
+#include <iomanip>
+#include <locale>
+#endif
 
 #ifdef _WIN32
 #include <fcntl.h>
@@ -64,15 +68,22 @@ std::string escape_text(const std::string& value) {
     return out;
 }
 
-std::string blob_to_hex(const std::vector<uint8_t>& data) {
-    std::ostringstream oss;
-    oss << "X'";
-    oss << std::hex << std::uppercase << std::setfill('0');
-    for (uint8_t byte : data) {
-        oss << std::setw(2) << static_cast<int>(byte);
+std::string bytes_to_hex(const uint8_t* data, size_t size) {
+    static constexpr char kHex[] = "0123456789ABCDEF";
+    std::string out;
+    out.reserve(size * 2 + 3);
+    out += "X'";
+    for (size_t i = 0; i < size; ++i) {
+        const uint8_t byte = data[i];
+        out.push_back(kHex[byte >> 4]);
+        out.push_back(kHex[byte & 0x0F]);
     }
-    oss << "'";
-    return oss.str();
+    out.push_back('\'');
+    return out;
+}
+
+std::string blob_to_hex(const std::vector<uint8_t>& data) {
+    return bytes_to_hex(data.data(), data.size());
 }
 
 } // namespace
@@ -96,14 +107,37 @@ bool collect_statements(const std::string& script,
                         std::string& error) {
     (void)error;
     std::string current;
-    for (char c : script) {
-        current.push_back(c);
-        if (sqlite3_complete(current.c_str())) {
-            auto trimmed = trim_copy(current);
-            if (!trimmed.empty()) {
-                statements.push_back(std::move(trimmed));
+    current.reserve(script.size());
+    for (size_t i = 0; i < script.size();) {
+        const size_t begin = i;
+        const char c = script[i];
+        if (c == '\'' || c == '"' || c == '`' || c == '[') {
+            const char close = (c == '[') ? ']' : c;
+            ++i;
+            while (i < script.size()) {
+                if (script[i++] != close) continue;
+                if (close != ']' && i < script.size() && script[i] == close) ++i;
+                else break;
             }
-            current.clear();
+            current.append(script, begin, i - begin);
+        } else if (c == '-' && i + 1 < script.size() && script[i + 1] == '-') {
+            const size_t nl = script.find('\n', i + 2);
+            i = (nl == std::string::npos) ? script.size() : nl + 1;
+            current.append(script, begin, i - begin);
+        } else if (c == '/' && i + 1 < script.size() && script[i + 1] == '*') {
+            const size_t end = script.find("*/", i + 2);
+            i = (end == std::string::npos) ? script.size() : end + 2;
+            current.append(script, begin, i - begin);
+        } else {
+            current.push_back(c);
+            ++i;
+            if (c == ';' && sqlite3_complete(current.c_str())) {
+                auto trimmed = trim_copy(current);
+                if (!trimmed.empty()) {
+                    statements.push_back(std::move(trimmed));
+                }
+                current.clear();
+            }
         }
     }
 
@@ -118,6 +152,10 @@ bool execute_script(Database& db,
                     const std::string& script,
                     std::vector<StatementResult>& results,
                     std::string& error) {
+    if (!db.is_open()) {
+        error = "Database not open";
+        return false;
+    }
     std::vector<std::string> statements;
     if (!collect_statements(script, statements, error)) {
         return false;
@@ -126,7 +164,12 @@ bool execute_script(Database& db,
     for (const auto& sql : statements) {
         auto stmt = db.prepare_statement(sql);
         if (!stmt.valid()) {
-            error = stmt.error().empty() ? db.last_error() : stmt.error();
+            const std::string prep_err = stmt.error().empty() ? db.last_error() : stmt.error();
+            if (prep_err.empty()) {
+                // Comment-only or empty SQL produces SQLITE_OK with a null sqlite3_stmt*.
+                continue;
+            }
+            error = prep_err;
             return false;
         }
 
@@ -171,7 +214,7 @@ struct ExportColumn {
     std::string name;
     std::string type;
     bool notnull = false;
-    bool pk = false;
+    int pk = 0;
     std::string dflt;
 };
 
@@ -218,10 +261,22 @@ void write_row(std::ostream& out, Statement& stmt, const std::string& quoted_tab
                 if (std::isinf(value)) {
                     out << (value < 0 ? "-9.0e999" : "9.0e999");
                 } else {
+#if defined(__cpp_lib_to_chars) && __cpp_lib_to_chars >= 201611L
+                    std::array<char, 64> buf{};
+                    const auto res = std::to_chars(
+                        buf.data(), buf.data() + buf.size(), value,
+                        std::chars_format::scientific, 16);
+                    if (res.ec == std::errc{}) {
+                        out.write(buf.data(), res.ptr - buf.data());
+                    } else {
+                        out << "NULL";
+                    }
+#else
                     std::ostringstream oss;
                     oss.imbue(std::locale::classic());
                     oss << std::scientific << std::setprecision(16) << value;
                     out << oss.str();
+#endif
                 }
                 break;
             }
@@ -233,7 +288,10 @@ void write_row(std::ostream& out, Statement& stmt, const std::string& quoted_tab
                 {
                     const auto text = stmt.text(i);
                     if (text.find('\0') != std::string::npos) {
-                        out << "CAST(" << blob_to_hex(std::vector<uint8_t>(text.begin(), text.end())) << " AS TEXT)";
+                        out << "CAST("
+                            << bytes_to_hex(reinterpret_cast<const uint8_t*>(text.data()),
+                                            text.size())
+                            << " AS TEXT)";
                     } else {
                         out << "'" << escape_text(text) << "'";
                     }
@@ -389,7 +447,7 @@ TableOutcome export_one_table(Database& db, sqlite3* handle, const std::string& 
         col.type = col_stmt.column_is_null(2) ? std::string() : col_stmt.text(2);
         col.notnull = col_stmt.int_value(3) != 0;
         col.dflt = col_stmt.column_is_null(4) ? std::string() : col_stmt.text(4);
-        col.pk = col_stmt.int_value(5) != 0;
+        col.pk = col_stmt.int_value(5);
         columns.push_back(std::move(col));
     }
     if (!col_stmt.error().empty()) {
@@ -413,6 +471,18 @@ TableOutcome export_one_table(Database& db, sqlite3* handle, const std::string& 
                                                                 : TableOutcome::failed;
     }
 
+    std::vector<const ExportColumn*> pk_cols;
+    for (const auto& col : columns) {
+        if (col.pk > 0) pk_cols.push_back(&col);
+    }
+    const bool composite_pk = pk_cols.size() > 1;
+    if (composite_pk) {
+        std::sort(pk_cols.begin(), pk_cols.end(),
+                  [](const ExportColumn* a, const ExportColumn* b) {
+                      return a->pk < b->pk;
+                  });
+    }
+
     out << "-- Table: " << table << "\n";
     out << "DROP TABLE IF EXISTS " << quoted_table << ";\n";
     out << "CREATE TABLE " << quoted_table << " (\n";
@@ -422,7 +492,7 @@ TableOutcome export_one_table(Database& db, sqlite3* handle, const std::string& 
         if (!col.type.empty()) {
             out << " " << col.type;
         }
-        if (col.pk) {
+        if (col.pk > 0 && !composite_pk) {
             out << " PRIMARY KEY";
         }
         if (col.notnull) {
@@ -431,10 +501,18 @@ TableOutcome export_one_table(Database& db, sqlite3* handle, const std::string& 
         if (!col.dflt.empty()) {
             out << " DEFAULT " << col.dflt;
         }
-        if (i + 1 < columns.size()) {
+        if (i + 1 < columns.size() || composite_pk) {
             out << ",";
         }
         out << "\n";
+    }
+    if (composite_pk) {
+        out << "    PRIMARY KEY (";
+        for (size_t i = 0; i < pk_cols.size(); ++i) {
+            if (i > 0) out << ", ";
+            out << quote_identifier(pk_cols[i]->name);
+        }
+        out << ")\n";
     }
     out << ");\n\n";
 
@@ -547,6 +625,10 @@ bool export_tables(Database& db,
         }
         if (in.peek() != std::ifstream::traits_type::eof()) {
             out << in.rdbuf();
+        }
+        if (in.bad()) {
+            staged_file.close();
+            return fail_staged("Cannot read temporary export file: " + body_file.path());
         }
     }
     if (!staged_file.close()) {

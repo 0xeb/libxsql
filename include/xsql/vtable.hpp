@@ -1134,20 +1134,46 @@ struct TransactionState {
 // (xFilter), which starts a new statement. A position the statement already
 // deleted names no row.
 struct LiveStatementPositions {
-    std::vector<size_t> deleted;  // scanned positions this statement deleted, ascending
+    static constexpr size_t kBlockSplit = 512;
+    std::vector<std::vector<size_t>> blocks;  // ascending blocks of ascending deleted positions
 
-    void reset() noexcept { deleted.clear(); }
+    void reset() noexcept { blocks.clear(); }
 
     // The current index of the row the statement scanned at `position`, or
     // nullopt when the statement already deleted that row.
     std::optional<size_t> current_index(size_t position) const {
-        const auto it = std::lower_bound(deleted.begin(), deleted.end(), position);
-        if (it != deleted.end() && *it == position) return std::nullopt;
-        return position - static_cast<size_t>(it - deleted.begin());
+        size_t before = 0;
+        for (const auto& block : blocks) {
+            if (block.back() < position) {
+                before += block.size();
+                continue;
+            }
+            const auto it = std::lower_bound(block.begin(), block.end(), position);
+            if (it != block.end() && *it == position) return std::nullopt;
+            before += static_cast<size_t>(it - block.begin());
+            break;
+        }
+        return position - before;
     }
 
     void record_delete(size_t position) {
-        deleted.insert(std::lower_bound(deleted.begin(), deleted.end(), position), position);
+        if (blocks.empty()) {
+            blocks.push_back({position});
+            return;
+        }
+        size_t bi = 0;
+        while (bi + 1 < blocks.size() && blocks[bi].back() < position) {
+            ++bi;
+        }
+        auto& block = blocks[bi];
+        const auto it = std::lower_bound(block.begin(), block.end(), position);
+        block.insert(it, position);
+        if (block.size() >= kBlockSplit) {
+            const size_t mid = block.size() / 2;
+            std::vector<size_t> right(block.begin() + static_cast<std::ptrdiff_t>(mid), block.end());
+            block.resize(mid);
+            blocks.insert(blocks.begin() + static_cast<std::ptrdiff_t>(bi + 1), std::move(right));
+        }
     }
 };
 
@@ -2416,7 +2442,7 @@ struct WriteGeneration {
 // Shared cache with indexes - lazily built, shared across all cursors
 template<typename RowData>
 struct SharedCache {
-    std::vector<RowData> data;
+    std::shared_ptr<const std::vector<RowData>> data;
     // Map from column value -> list of row indices in data
     std::vector<std::unordered_map<int64_t, std::vector<size_t>>> indexes;
     // Parallel sorted views for range pushdown, one slot per hash index. Built on
@@ -2594,16 +2620,17 @@ struct CachedTableDef {
         std::lock_guard<std::mutex> lock(shared_cache->mutex);
         if (shared_cache->built) return;
 
-        shared_cache->data.clear();
+        shared_cache->data.reset();
         shared_cache->indexes.clear();
         shared_cache->sorted_indexes.clear();
         shared_cache->mutation_snapshot = false;
 
+        auto built_data = std::make_shared<std::vector<RowData>>();
         // Build the cache
         if (stateful_cache_builder_fn || cache_builder_fn) {
-            build_rows(shared_cache->data);
+            build_rows(*built_data);
             if (!get_vtab_error().empty()) {
-                shared_cache->data.clear();
+                shared_cache->data.reset();
                 shared_cache->indexes.clear();
                 shared_cache->sorted_indexes.clear();
                 shared_cache->built = false;
@@ -2621,12 +2648,13 @@ struct CachedTableDef {
         for (size_t idx = 0; idx < index_defs.size(); ++idx) {
             auto& index_map = shared_cache->indexes[idx];
             const auto& key_fn = index_defs[idx].second;
-            for (size_t row = 0; row < shared_cache->data.size(); ++row) {
-                int64_t key = key_fn(shared_cache->data[row]);
+            for (size_t row = 0; row < built_data->size(); ++row) {
+                int64_t key = key_fn((*built_data)[row]);
                 index_map[key].push_back(row);
             }
         }
 
+        shared_cache->data = std::move(built_data);
         shared_cache->built = true;
     }
 
@@ -2635,7 +2663,7 @@ struct CachedTableDef {
         write_generation.bump();
         if (shared_cache) {
             std::lock_guard<std::mutex> lock(shared_cache->mutex);
-            shared_cache->data.clear();
+            shared_cache->data.reset();
             shared_cache->indexes.clear();
             shared_cache->sorted_indexes.clear();
             shared_cache->built = false;
@@ -2702,15 +2730,23 @@ inline bool cached_row_lookup_or_error(const CachedTableDef<RowData>* def, int64
 }
 
 template<typename RowData>
+inline void invalidate_shared_cache_after_mutation(
+    const WriteGeneration& write_generation,
+    const std::shared_ptr<SharedCache<RowData>>& shared_cache) {
+    write_generation.bump();
+    if (!shared_cache) return;
+    std::lock_guard<std::mutex> lock(shared_cache->mutex);
+    shared_cache->indexes.clear();
+    shared_cache->sorted_indexes.clear();
+    shared_cache->built = false;
+    shared_cache->mutation_snapshot =
+        shared_cache->data && !shared_cache->data->empty();
+}
+
+template<typename RowData>
 inline void cached_table_invalidate_after_mutation(const CachedTableDef<RowData>* def) {
     if (!def) return;
-    def->write_generation.bump();
-    if (!def->shared_cache) return;
-    std::lock_guard<std::mutex> lock(def->shared_cache->mutex);
-    def->shared_cache->indexes.clear();
-    def->shared_cache->sorted_indexes.clear();
-    def->shared_cache->built = false;
-    def->shared_cache->mutation_snapshot = !def->shared_cache->data.empty();
+    invalidate_shared_cache_after_mutation(def->write_generation, def->shared_cache);
 }
 
 // Query-scoped scan-driven mutation support. A no_shared_cache table has no
@@ -2755,16 +2791,17 @@ inline bool ensure_query_scoped_mutation_snapshot(const CachedTableDef<RowData>*
     auto& snap = *def->shared_cache;
     std::lock_guard<std::mutex> lock(snap.mutex);
     if (!snap.mutation_snapshot) {
-        snap.data.clear();
+        auto built_rows = std::make_shared<std::vector<RowData>>();
         clear_vtab_error();
-        def->build_rows(snap.data);
+        def->build_rows(*built_rows);
         if (!get_vtab_error().empty()) {
-            snap.data.clear();
+            snap.data.reset();
             snap.indexes.clear();
             snap.mutation_snapshot = false;
             snap.built = false;
             return false;
         }
+        snap.data = std::move(built_rows);
         snap.mutation_snapshot = true;
         snap.built = false;
     }
@@ -2777,7 +2814,7 @@ inline void clear_query_scoped_mutation_snapshot(const CachedTableDef<RowData>* 
     std::lock_guard<std::mutex> lock(def->shared_cache->mutex);
     if (def->shared_cache->mutation_snapshot) {
         def->shared_cache->mutation_snapshot = false;
-        def->shared_cache->data.clear();
+        def->shared_cache->data.reset();
     }
 }
 
@@ -2795,7 +2832,11 @@ inline bool like_constraint_has_usable_prefix(sqlite3_index_info* pInfo, int i) 
     const unsigned char* text = sqlite3_value_text(rhs);
     if (!text) return false;
     const char c0 = static_cast<char>(text[0]);
-    return c0 != '\0' && c0 != '%' && c0 != '_' && c0 != '\\';
+    if (c0 == '\0') return false;
+    if (pInfo->aConstraint[i].op == SQLITE_INDEX_CONSTRAINT_GLOB) {
+        return c0 != '*' && c0 != '?' && c0 != '[';
+    }
+    return c0 != '%' && c0 != '_' && c0 != '\\';
 }
 
 // Build (once) the sorted (key,row) view for range pushdown from a data vector +
@@ -2904,12 +2945,11 @@ struct CachedCursor {
     bool cursor_index_built = false;
     uint64_t index_generation = 0;  // write generation index_cache was built at
 
-    // Cursor-owned copy of a shared-cache EQ lookup's matched rows. The old code
-    // stored pointers into the shared index map + data and read them across the
-    // statement without the cache mutex, so a concurrent invalidate/rebuild freed
-    // them (use-after-free). Copying under the lock keeps no shared pointer alive
-    // past xFilter; EQ matched-sets are small, so the copy is cheap.
-    std::vector<RowData> index_row_copy;
+    // Pinned immutable snapshot of SharedCache::data captured under shared->mutex
+    // in xFilter. Keeps full scans and index/range/constraint scans lock-free,
+    // zero-copy, immune to concurrent invalidation/rebuild UAF, and preserves
+    // original positional rowids.
+    std::shared_ptr<const std::vector<RowData>> shared_snapshot;
     // Parallel sorted views for range pushdown on a query-scoped table, one slot
     // per index, built lazily on the first range query against this cursor and
     // reused thereafter (like cursor_indexes). Dropped with the cursor.
@@ -3033,10 +3073,10 @@ inline int cached_vtab_eof(sqlite3_vtab_cursor* pCursor) {
     if (cursor->using_count_only) {
         return cursor->current_row >= cursor->count_only_total ? 1 : 0;
     }
-    // Full scan using shared cache
-    if (cursor->def->use_shared_cache && cursor->def->shared_cache &&
-        (cursor->def->shared_cache->built || cursor->def->shared_cache->mutation_snapshot)) {
-        return cursor->current_row >= cursor->def->shared_cache->data.size() ? 1 : 0;
+    // Full scan using pinned shared-cache snapshot
+    if (cursor->def->use_shared_cache) {
+        return (!cursor->shared_snapshot ||
+                cursor->current_row >= cursor->shared_snapshot->size()) ? 1 : 0;
     }
     return cursor->current_row >= cursor->cache.size() ? 1 : 0;
 }
@@ -3107,12 +3147,10 @@ inline int cached_vtab_column(sqlite3_vtab_cursor* pCursor, sqlite3_context* ctx
             sqlite3_result_null(ctx);
         }
     } else {
-        // Full scan: use shared cache if available, else local cache
-        const auto& shared = cursor->def->shared_cache;
-        if (cursor->def->use_shared_cache && shared &&
-            (shared->built || shared->mutation_snapshot) &&
-            cursor->current_row < shared->data.size()) {
-            cursor->def->columns[col].get(fctx, shared->data[cursor->current_row]);
+        // Full scan: use pinned shared snapshot if available, else local cache
+        if (cursor->def->use_shared_cache && cursor->shared_snapshot &&
+            cursor->current_row < cursor->shared_snapshot->size()) {
+            cursor->def->columns[col].get(fctx, (*cursor->shared_snapshot)[cursor->current_row]);
         } else if (cursor->current_row < cursor->cache.size()) {
             cursor->def->columns[col].get(fctx, cursor->cache[cursor->current_row]);
         } else {
@@ -3160,9 +3198,9 @@ inline int cached_vtab_rowid(sqlite3_vtab_cursor* pCursor, sqlite3_int64* pRowid
         // position, so it agrees with what filter iterators return and with
         // row_lookup()-based UPDATE/DELETE reconstruction.
         const RowData* r = nullptr;
-        if (def->use_shared_cache && def->shared_cache &&
-            cursor->current_row < def->shared_cache->data.size()) {
-            r = &def->shared_cache->data[cursor->current_row];
+        if (def->use_shared_cache && cursor->shared_snapshot &&
+            cursor->current_row < cursor->shared_snapshot->size()) {
+            r = &(*cursor->shared_snapshot)[cursor->current_row];
         } else if (cursor->current_row < cursor->cache.size()) {
             r = &cursor->cache[cursor->current_row];
         }
@@ -3189,6 +3227,7 @@ inline int cached_vtab_filter(sqlite3_vtab_cursor* pCursor, int idxNum, const ch
     cursor->index_matches = nullptr;
     cursor->index_pos = 0;
     cursor->range_matches.clear();
+    cursor->shared_snapshot.reset();
     cursor->using_count_only = false;
     cursor->count_only_total = 0;
     cursor->current_row = 0;
@@ -3271,9 +3310,26 @@ inline int cached_vtab_filter(sqlite3_vtab_cursor* pCursor, int idxNum, const ch
                     if (!get_vtab_error().empty()) {
                         return return_vtab_error(pCursor->pVtab);
                     }
-                    const auto& shared = def->shared_cache;
-                    if (shared && shared->built) {
-                        pick(shared->data, false);
+                    std::shared_ptr<const std::vector<RowData>> snap;
+                    if (const auto& shared = def->shared_cache) {
+                        std::lock_guard<std::mutex> lock(shared->mutex);
+                        if (shared->built && shared->data) {
+                            snap = shared->data;
+                        }
+                    }
+                    if (snap) {
+                        if (def->rowid_fn) {
+                            for (const auto& row : *snap) {
+                                if (def->rowid_fn(row) != raw_rowid) continue;
+                                cursor->rowid_lookup_row = row;
+                                cursor->rowid_lookup_eof = false;
+                                break;
+                            }
+                        } else if (raw_rowid >= 0 &&
+                                   static_cast<uint64_t>(raw_rowid) < snap->size()) {
+                            cursor->rowid_lookup_row = (*snap)[static_cast<size_t>(raw_rowid)];
+                            cursor->rowid_lookup_eof = false;
+                        }
                     }
                 } else if (def->has_cache_builder()) {
                     std::vector<RowData> rows;
@@ -3382,21 +3438,20 @@ inline int cached_vtab_filter(sqlite3_vtab_cursor* pCursor, int idxNum, const ch
                     }
                     const auto& shared = cursor->def->shared_cache;
                     if (shared) {
-                        // Same hardening as the range arm: evaluate AND copy the
-                        // matched rows into cursor-owned storage under the cache
-                        // mutex, so index_data_source never points into
-                        // shared->data once the lock is released (a concurrent
-                        // invalidate reallocates it -> use-after-free).
                         std::lock_guard<std::mutex> lock(shared->mutex);
-                        cursor->index_row_copy.clear();
-                        for (const auto& row : shared->data) {
-                            if (!row_matches(row)) continue;
-                            cursor->index_row_copy.push_back(row);
-                            cursor->range_matches.push_back(
-                                cursor->index_row_copy.size() - 1);
+                        if (shared->built && shared->data) {
+                            cursor->shared_snapshot = shared->data;
                         }
                     }
-                    cursor->index_data_source = &cursor->index_row_copy;
+                    if (cursor->shared_snapshot) {
+                        const auto& rows = *cursor->shared_snapshot;
+                        for (size_t pos = 0; pos < rows.size(); ++pos) {
+                            if (row_matches(rows[pos])) {
+                                cursor->range_matches.push_back(pos);
+                            }
+                        }
+                    }
+                    cursor->index_data_source = cursor->shared_snapshot.get();
                 } else {
                     if (!cursor->cursor_index_built) {
                         cursor->index_cache.clear();
@@ -3506,35 +3561,20 @@ inline int cached_vtab_filter(sqlite3_vtab_cursor* pCursor, int idxNum, const ch
                         // lock (see below), so no pointer into shared->data survives
                         // past the lock.
                         std::lock_guard<std::mutex> lock(shared->mutex);
-                        if (shared->built &&
+                        if (shared->built && shared->data &&
                             static_cast<size_t>(index_pos) < shared->sorted_indexes.size()) {
                             auto& sorted = shared->sorted_indexes[index_pos];
                             if (!sorted.built) {
-                                detail::build_sorted_index(sorted, shared->data,
+                                detail::build_sorted_index(sorted, *shared->data,
                                                            index_defs[index_pos].second);
                             }
                             cursor->range_matches.clear();
                             detail::collect_range_matches(sorted, range_flags, low, high,
                                                           cursor->range_matches);
-                            // Copy the matched rows into cursor-owned storage under the
-                            // cache mutex, then remap range_matches to local indices, so
-                            // index_data_source never points into shared->data past this
-                            // lock. The old code set index_data_source = &shared->data and
-                            // dereferenced it UNLOCKED during xColumn/xRowid iteration; a
-                            // concurrent invalidate/rebuild clears+reallocates shared->data
-                            // under this same mutex, so that read was a use-after-free /
-                            // data race (mirrors the EQ branch's fix below).
-                            // collect_range_matches only emits positions valid for the
-                            // current shared->data (built under this lock).
-                            cursor->index_row_copy.clear();
-                            cursor->index_row_copy.reserve(cursor->range_matches.size());
-                            for (size_t& slot : cursor->range_matches) {
-                                cursor->index_row_copy.push_back(shared->data[slot]);
-                                slot = cursor->index_row_copy.size() - 1;
-                            }
+                            cursor->shared_snapshot = shared->data;
                             cursor->using_index = true;
                             cursor->index_matches = &cursor->range_matches;
-                            cursor->index_data_source = &cursor->index_row_copy;
+                            cursor->index_data_source = cursor->shared_snapshot.get();
                             cursor->index_pos = 0;
                             return to_sqlite_status(Status::ok);
                         }
@@ -3618,24 +3658,17 @@ inline int cached_vtab_filter(sqlite3_vtab_cursor* pCursor, int idxNum, const ch
                         // without this lock, so a concurrent invalidate/rebuild freed
                         // them (use-after-free). Re-check `built` under the lock.
                         std::lock_guard<std::mutex> lock(shared->mutex);
-                        if (shared->built &&
+                        if (shared->built && shared->data &&
                             static_cast<size_t>(index_pos) < shared->indexes.size()) {
                             auto it = shared->indexes[index_pos].find(key);
-                            cursor->index_row_copy.clear();
                             cursor->range_matches.clear();
                             if (it != shared->indexes[index_pos].end()) {
-                                cursor->index_row_copy.reserve(it->second.size());
-                                for (size_t pos : it->second) {
-                                    if (pos < shared->data.size()) {
-                                        cursor->range_matches.push_back(
-                                            cursor->index_row_copy.size());
-                                        cursor->index_row_copy.push_back(shared->data[pos]);
-                                    }
-                                }
+                                cursor->range_matches = it->second;
                             }
+                            cursor->shared_snapshot = shared->data;
                             cursor->using_index = true;
                             cursor->index_matches = &cursor->range_matches;
-                            cursor->index_data_source = &cursor->index_row_copy;
+                            cursor->index_data_source = cursor->shared_snapshot.get();
                             cursor->index_pos = 0;
                             return to_sqlite_status(Status::ok);
                         }
@@ -3698,6 +3731,12 @@ inline int cached_vtab_filter(sqlite3_vtab_cursor* pCursor, int idxNum, const ch
         cursor->def->ensure_cache_built();
         if (!get_vtab_error().empty()) {
             return return_vtab_error(pCursor->pVtab);
+        }
+        if (const auto& shared = cursor->def->shared_cache) {
+            std::lock_guard<std::mutex> lock(shared->mutex);
+            if (shared->built || shared->mutation_snapshot) {
+                cursor->shared_snapshot = shared->data;
+            }
         }
     } else if (cursor->def->projection_cache_builder_fn ||
                cursor->def->has_cache_builder()) {
@@ -4053,6 +4092,15 @@ inline int cached_vtab_update(sqlite3_vtab* pVtab, int argc, sqlite3_value** arg
         const auto& shared = def->shared_cache;
         RowData temp_row{};
         RowData* row_ptr = nullptr;
+        std::shared_ptr<const std::vector<RowData>> shared_snap;
+        bool shared_built = false;
+        bool shared_mutation_snapshot = false;
+        if (shared) {
+            std::lock_guard<std::mutex> lock(shared->mutex);
+            shared_built = shared->built;
+            shared_mutation_snapshot = shared->mutation_snapshot;
+            shared_snap = shared->data;
+        }
 
         // Positional cache lookups (shared->data[rowid] / cache_builder[rowid])
         // are valid ONLY when the rowid is a cache position: not opted out
@@ -4065,42 +4113,30 @@ inline int cached_vtab_update(sqlite3_vtab* pVtab, int argc, sqlite3_value** arg
             (((!def->rowid_fn) && def->use_shared_cache) || static_cast<bool>(def->row_lookup));
 
         clear_vtab_error();
-        if (def->snapshot_mutations && def->rowid_fn && shared && shared->mutation_snapshot) {
-            // Opt-in snapshot (shifting-identity rowid): resolve by matching
-            // rowid_fn over the STABLE pre-mutation snapshot, so a multi-row DELETE
-            // targets the row identified at scan time even after earlier rows
-            // shifted live positions. Terminal: if no snapshot row matches (the
-            // identity changed within this statement) fail honestly rather than
-            // resolving live (which would hit the wrong row).
-            for (auto& snap_row : shared->data) {
-                if (def->rowid_fn(snap_row) == raw_rowid) { row_ptr = &snap_row; break; }
+        if (def->snapshot_mutations && def->rowid_fn && shared_snap && shared_mutation_snapshot) {
+            for (const auto& snap_row : *shared_snap) {
+                if (def->rowid_fn(snap_row) == raw_rowid) {
+                    temp_row = snap_row;
+                    row_ptr = &temp_row;
+                    break;
+                }
             }
         } else if (def->row_lookup) {
-            // row_lookup is the sole authority for a table that has one: every
-            // rowid its scans report is a key (see CachedTableBuilder::row_lookup),
-            // so an unresolvable rowid is a row that is gone -- never a cache
-            // position to retry.
             if (!detail::cached_row_lookup_or_error(def, raw_rowid, temp_row)) {
                 return return_vtab_error(pVtab);
             }
             row_ptr = &temp_row;
-        } else if (reconstruct_by_rowid && !def->rowid_fn && shared && shared->built &&
-            raw_rowid >= 0 && rowid < shared->data.size()) {
-            row_ptr = &shared->data[rowid];
-        } else if (reconstruct_by_rowid && !def->rowid_fn && shared && shared->mutation_snapshot &&
-                   raw_rowid >= 0 && rowid < shared->data.size()) {
-            row_ptr = &shared->data[rowid];
-        } else if (!def->use_shared_cache && shared && shared->mutation_snapshot &&
-                   raw_rowid >= 0 && rowid < shared->data.size()) {
-            // Query-scoped positional snapshot: stable across the multi-row
-            // statement, so this rowid still maps to the pre-mutation row (the
-            // per-xUpdate rebuild below would read the already-mutated data).
-            row_ptr = &shared->data[rowid];
+        } else if (reconstruct_by_rowid && !def->rowid_fn && shared_snap &&
+                   (shared_built || shared_mutation_snapshot) &&
+                   raw_rowid >= 0 && rowid < shared_snap->size()) {
+            temp_row = (*shared_snap)[rowid];
+            row_ptr = &temp_row;
+        } else if (!def->use_shared_cache && shared_snap && shared_mutation_snapshot &&
+                   raw_rowid >= 0 && rowid < shared_snap->size()) {
+            temp_row = (*shared_snap)[rowid];
+            row_ptr = &temp_row;
         } else if (!def->rowid_fn && !def->use_shared_cache &&
                    def->has_cache_builder() && raw_rowid >= 0) {
-            // Non-shared positional rebuild: without a rowid_fn (and so without a
-            // row_lookup) a full-scan rowid IS the row's index in the freshly
-            // rebuilt cache.
             std::vector<RowData> rows;
             def->build_rows(rows);
             if (rowid < rows.size()) {
@@ -4160,6 +4196,15 @@ inline int cached_vtab_update(sqlite3_vtab* pVtab, int argc, sqlite3_value** arg
         const auto& shared = def->shared_cache;
         RowData* row_ptr = nullptr;
         RowData temp_row{};
+        std::shared_ptr<const std::vector<RowData>> shared_snap;
+        bool shared_built = false;
+        bool shared_mutation_snapshot = false;
+        if (shared) {
+            std::lock_guard<std::mutex> lock(shared->mutex);
+            shared_built = shared->built;
+            shared_mutation_snapshot = shared->mutation_snapshot;
+            shared_snap = shared->data;
+        }
 
         // Reconstruct-by-rowid (and thus NOCHANGE-eligible) exactly when the row
         // can be resolved from the rowid alone: a POSITIONAL shared-cache index
@@ -4175,65 +4220,43 @@ inline int cached_vtab_update(sqlite3_vtab* pVtab, int argc, sqlite3_value** arg
              || detail::query_scoped_uses_mutation_snapshot(def));
 
         clear_vtab_error();
-        if (def->snapshot_mutations && def->rowid_fn && shared && shared->mutation_snapshot) {
-            // Opt-in snapshot (shifting-identity rowid, see DELETE): resolve by
-            // matching rowid_fn over the STABLE pre-mutation snapshot so a multi-row
-            // UPDATE targets the scan-time row even after earlier rows shifted live
-            // indices. NOCHANGE stays enabled (reconstruct_by_rowid is true), so the
-            // snapshot row supplies unchanged columns. Terminal: no match => the
-            // identity changed within this statement; fail honestly.
-            for (auto& snap_row : shared->data) {
-                if (def->rowid_fn(snap_row) == raw_rowid) { row_ptr = &snap_row; break; }
+        if (def->snapshot_mutations && def->rowid_fn && shared_snap && shared_mutation_snapshot) {
+            for (const auto& snap_row : *shared_snap) {
+                if (def->rowid_fn(snap_row) == raw_rowid) {
+                    temp_row = snap_row;
+                    row_ptr = &temp_row;
+                    break;
+                }
             }
         } else if (def->row_lookup) {
             if (!reconstruct_by_rowid && def->row_from_argv) {
-                // Opted out (update_from_column_values): NOCHANGE is off, so every
-                // column carries its real value and the table reconstructs the row
-                // from them. The rowid is not interpreted at all.
                 detail::with_args(argc, argv, [&](FunctionArg* args) {
                     def->row_from_argv(temp_row, argc, args);
                 });
                 row_ptr = &temp_row;
             } else {
-                // row_lookup is the sole authority (see DELETE): every rowid the
-                // scans report is a key, so one it cannot resolve is a row that is
-                // gone -- never a cache position, never argv under NOCHANGE.
                 if (!detail::cached_row_lookup_or_error(def, raw_rowid, temp_row)) {
                     return return_vtab_error(pVtab);
                 }
                 row_ptr = &temp_row;
             }
-        } else if (reconstruct_by_rowid && !def->rowid_fn && shared && shared->built &&
-            raw_rowid >= 0 && old_rowid < shared->data.size()) {
-            // Positional shared-cache reconstruction -- valid only when the rowid
-            // is a cache position: not opted out (reconstruct_by_rowid) and no
-            // stable rowid_fn. An opt-out table's filter-iterator rowid may
-            // overlap a cache index, so it must reconstruct from argv instead.
-            row_ptr = &shared->data[old_rowid];
-        } else if (reconstruct_by_rowid && !def->rowid_fn && shared && shared->mutation_snapshot &&
-                   raw_rowid >= 0 && old_rowid < shared->data.size()) {
-            row_ptr = &shared->data[old_rowid];
+        } else if (reconstruct_by_rowid && !def->rowid_fn && shared_snap &&
+                   (shared_built || shared_mutation_snapshot) &&
+                   raw_rowid >= 0 && old_rowid < shared_snap->size()) {
+            temp_row = (*shared_snap)[old_rowid];
+            row_ptr = &temp_row;
         } else if (!reconstruct_by_rowid && def->row_from_argv) {
-            // NOCHANGE is disabled for this table, so unchanged identity columns
-            // (ea, func_addr, ...) carry their REAL values in argv. Reconstruct
-            // from them -- the path for opt-out tables and for tables whose rowid
-            // cannot be resolved to a row (no positional cache, no row_lookup,
-            // e.g. shared-cache + rowid_fn without row_lookup).
             detail::with_args(argc, argv, [&](FunctionArg* args) {
                 def->row_from_argv(temp_row, argc, args);
             });
             row_ptr = &temp_row;
-        } else if (!def->use_shared_cache && shared && shared->mutation_snapshot &&
-                   raw_rowid >= 0 && old_rowid < shared->data.size()) {
-            // Query-scoped positional snapshot (see DELETE): a stable pre-mutation
-            // row for a multi-row UPDATE, instead of a rebuild on mutated data.
-            row_ptr = &shared->data[old_rowid];
+        } else if (!def->use_shared_cache && shared_snap && shared_mutation_snapshot &&
+                   raw_rowid >= 0 && old_rowid < shared_snap->size()) {
+            temp_row = (*shared_snap)[old_rowid];
+            row_ptr = &temp_row;
         } else if (!def->update_from_column_values && !def->rowid_fn &&
                    !def->use_shared_cache && def->has_cache_builder() &&
                    raw_rowid >= 0) {
-            // Position-based rebuild: a full-scan rowid is the row's index in the
-            // cache_builder output (only valid when the rowid is positional, i.e.
-            // no rowid_fn, and not opted out). NOCHANGE is off here, so safe.
             std::vector<RowData> rows;
             def->build_rows(rows);
             if (old_rowid < rows.size()) {
@@ -4241,15 +4264,6 @@ inline int cached_vtab_update(sqlite3_vtab* pVtab, int argc, sqlite3_value** arg
                 row_ptr = &temp_row;
             }
         } else if (def->row_from_argv) {
-            // Last-resort reconstruction via row_populator. CONTRACT: when this
-            // path can run under NOCHANGE (a positional shared-cache table whose
-            // cache is not built yet, reached via filter_eq), the populator MUST
-            // resolve the row from the rowid in argv[0] (real even under
-            // NOCHANGE) and apply only non-NOCHANGE column values. Populators
-            // that read identity from argv COLUMNS must keep NOCHANGE disabled --
-            // by opting out, or by exposing a stable rowid_fn without a
-            // row_lookup -- so those columns carry real values (see the
-            // cached_vtab_column() NOCHANGE gate).
             detail::with_args(argc, argv, [&](FunctionArg* args) {
                 def->row_from_argv(temp_row, argc, args);
             });
@@ -4351,6 +4365,11 @@ inline bool detail::register_cached_vtable_sqlite(sqlite3* db,
 
     auto* owned = detail::clone_def(def);
     if (!owned) return false;
+    if (owned->use_shared_cache && !owned->shared_cache) {
+        owned->shared_cache = std::make_shared<SharedCache<RowData>>();
+    }
+    const auto wg = owned->write_generation;
+    const auto sc = owned->shared_cache;
 
     int rc = sqlite3_create_module_v2(
         db,
@@ -4368,11 +4387,10 @@ inline bool detail::register_cached_vtable_sqlite(sqlite3* db,
         // fails" — same rule as sqlite3_create_function_v2.)
         return false;
     }
-    // Let xsql::invalidate_cached_tables(db) reach this clone -- what a SQL
-    // function that mutates the engine calls, since it holds no table handle.
-    // destroy_cached_def removes the entry when SQLite drops the module.
-    detail::register_cached_table_invalidator(db, owned, [owned] {
-        detail::cached_table_invalidate_after_mutation(owned);
+    // Capture shared ownership of write_generation + shared_cache (not raw
+    // `owned*`), so concurrent module destruction cannot UAF a copied callback.
+    detail::register_cached_table_invalidator(db, owned, [wg, sc] {
+        detail::invalidate_shared_cache_after_mutation(wg, sc);
     });
     return true;
 }

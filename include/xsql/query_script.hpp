@@ -18,16 +18,29 @@
 #include <xsql/cli/table_printer.hpp>
 #include <xsql/database.hpp>
 #include <xsql/interruption.hpp>
+#include <xsql/detail/statement_sql.hpp>
 #include <xsql/json.hpp>
 #include <xsql/script.hpp>
+#include <xsql/statement_extensions.hpp>
 
 #include <sqlite3.h>
 
+#include <algorithm>
+#include <array>
 #include <atomic>
+#include <charconv>
 #include <chrono>
+#include <cmath>
 #include <cstddef>
 #include <exception>
+#if !(defined(__cpp_lib_to_chars) && __cpp_lib_to_chars >= 201611L)
+#include <iomanip>
+#include <limits>
+#include <locale>
+#include <sstream>
+#endif
 #include <functional>
+#include <locale>
 #include <memory>
 #include <optional>
 #include <sstream>
@@ -69,6 +82,12 @@ struct ScriptOptions {
     // observe a disconnect until it tries to write the completed response. Null =>
     // never cancelled.
     std::function<bool()> should_cancel;
+    // Present means one prepared statement, with owned values bound by index.
+    // Buffered execution only; PRAGMAs are rejected before preparation. The
+    // HTTP server permits this only for explicitly capable executors.
+    std::optional<std::vector<QueryParam>> parameters;
+    // Opaque product-owned expected source token. Never interpreted by SQLite.
+    std::optional<std::string> expected_source;
 };
 
 // ----- Per-statement record --------------------------------------------------
@@ -98,6 +117,7 @@ struct ScriptStatementResult {
     bool timed_out = false;
     bool partial = false;
     std::vector<std::string> warnings;
+    StatementExtensions extensions;
 
     bool is_null_cell(std::size_t row_index, std::size_t col_index) const {
         if (row_index >= rows.size()) return false;
@@ -285,13 +305,20 @@ inline ScriptResult run_script(const std::string& script,
 
     std::vector<std::string> statements;
     std::string split_error;
-    if (!collect_statements(script, statements, split_error)) {
+    const bool collected = options.parameters
+        ? detail::collect_safe_prepared_statement(script, statements, split_error)
+        : collect_statements(script, statements, split_error);
+    if (!collected) {
         agg.parse_error = split_error.empty()
             ? std::string("Failed to parse SQL script")
             : split_error;
         return agg;
     }
 
+    if (options.parameters && options.continue_on_error) {
+        agg.parse_error = "Bound queries require exactly one statement and fail-fast execution";
+        return agg;
+    }
     agg.statement_count = statements.size();
     agg.results.reserve(statements.size());
 
@@ -434,9 +461,23 @@ inline bool json_is_valid_utf8_sequence(const std::string& input, size_t pos, si
 // result is always well-formed JSON (a non-UTF-8 cell -- binary strings, Latin-1
 // comments, netnode blobs -- can no longer produce unparseable output).
 inline void append_json_string(std::string& out, const std::string& s) {
+    static constexpr char kHex[] = "0123456789abcdef";
     out.push_back('"');
-    for (size_t i = 0; i < s.size();) {
-        const unsigned char c = static_cast<unsigned char>(s[i]);
+    const char* data = s.data();
+    const size_t n = s.size();
+    size_t i = 0;
+    while (i < n) {
+        const size_t run_start = i;
+        while (i < n) {
+            const unsigned char c = static_cast<unsigned char>(data[i]);
+            if (c < 0x20U || c >= 0x80U || c == '"' || c == '\\') break;
+            ++i;
+        }
+        if (i > run_start) {
+            out.append(data + run_start, i - run_start);
+            if (i == n) break;
+        }
+        const unsigned char c = static_cast<unsigned char>(data[i]);
         switch (c) {
             case '"':  out += "\\\""; ++i; break;
             case '\\': out += "\\\\"; ++i; break;
@@ -447,22 +488,17 @@ inline void append_json_string(std::string& out, const std::string& s) {
             case '\t': out += "\\t";  ++i; break;
             default:
                 if (c < 0x20U) {
-                    char buf[8];
-                    std::snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned int>(c));
-                    out += buf;
-                    ++i;
-                } else if (c < 0x80U) {
-                    out.push_back(static_cast<char>(c));
+                    const char esc[6] = {'\\', 'u', '0', '0', kHex[c >> 4], kHex[c & 0x0FU]};
+                    out.append(esc, 6);
                     ++i;
                 } else {
                     size_t seq_len = 0;
                     if (json_is_valid_utf8_sequence(s, i, seq_len)) {
-                        out.append(s.data() + i, seq_len);
+                        out.append(data + i, seq_len);
                         i += seq_len;
                     } else {
-                        char buf[8];
-                        std::snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned int>(c));
-                        out += buf;
+                        const char esc[6] = {'\\', 'u', '0', '0', kHex[c >> 4], kHex[c & 0x0FU]};
+                        out.append(esc, 6);
                         ++i;
                     }
                 }
@@ -472,15 +508,40 @@ inline void append_json_string(std::string& out, const std::string& s) {
 }
 
 inline void append_json_number(std::string& out, double v) {
-    // Drop trailing zeros for whole numbers; integer-cast when v has no
-    // fractional part.
-    if (v == static_cast<double>(static_cast<long long>(v))) {
-        out += std::to_string(static_cast<long long>(v));
-    } else {
-        std::ostringstream ss;
-        ss << v;
-        out += ss.str();
+    if (!std::isfinite(v)) {
+        out += "null";
+        return;
     }
+    if (v == 0.0) {
+        out.push_back('0');
+        return;
+    }
+    // Exact integer fast path within IEEE-754 double exact integer range.
+    if (v >= -9007199254740992.0 && v <= 9007199254740992.0 && std::trunc(v) == v) {
+        std::array<char, 32> buf{};
+        const auto res = std::to_chars(buf.data(), buf.data() + buf.size(),
+                                       static_cast<long long>(v));
+        if (res.ec == std::errc{}) {
+            out.append(buf.data(), static_cast<std::size_t>(res.ptr - buf.data()));
+            return;
+        }
+    }
+    std::array<char, 64> buf{};
+#if defined(__cpp_lib_to_chars) && __cpp_lib_to_chars >= 201611L
+    const auto res = std::to_chars(buf.data(), buf.data() + buf.size(), v,
+                                   std::chars_format::general);
+    if (res.ec == std::errc{}) {
+        out.append(buf.data(), static_cast<std::size_t>(res.ptr - buf.data()));
+    } else {
+        out += "null";
+    }
+#else
+    (void)buf;
+    std::ostringstream oss;
+    oss.imbue(std::locale::classic());
+    oss << std::setprecision(std::numeric_limits<double>::max_digits10) << v;
+    out += oss.str();
+#endif
 }
 
 inline void append_statement_json(std::string& out,
@@ -555,6 +616,10 @@ inline void append_statement_json(std::string& out,
         out.push_back(']');
     }
 
+    if (!r.extensions.empty()) {
+        out += ",\"extensions\":";
+        out += r.extensions.value().dump();
+    }
     out.push_back('}');
 }
 
@@ -679,6 +744,16 @@ inline ScriptResult json_to_script_result(const std::string& json_str) {
                     s.warnings.push_back(w.is_string() ? w.get<std::string>() : w.dump());
                 }
             }
+            if (js.contains("extensions")) {
+                if (!js["extensions"].is_object()) {
+                    r.success = false; r.parse_error = "json_to_script_result: invalid statement extensions"; return r;
+                }
+                for (auto it = js["extensions"].begin(); it != js["extensions"].end(); ++it) {
+                    if (!s.extensions.set(it.key(), it.value())) {
+                        r.success = false; r.parse_error = "json_to_script_result: invalid statement extensions"; return r;
+                    }
+                }
+            }
             if (js.contains("columns") && js["columns"].is_array()) {
                 for (const auto& c : js["columns"]) {
                     s.columns.push_back(c.is_string() ? c.get<std::string>() : c.dump());
@@ -741,6 +816,7 @@ inline std::string script_result_to_text(const ScriptResult& r) {
     }
 
     std::ostringstream out;
+    out.imbue(std::locale::classic());
     for (std::size_t i = 0; i < r.results.size(); ++i) {
         const auto& s = r.results[i];
         out << "-- statement " << (s.statement_index + 1)
@@ -903,13 +979,20 @@ inline std::string script_result_to_jsonl(const ScriptResult& r) {
             continue;
         }
         const auto keys = detail::unique_json_object_keys(s.columns);
+        std::vector<std::string> encoded_keys;
+        encoded_keys.reserve(keys.size());
+        for (const auto& key : keys) {
+            std::string encoded;
+            detail::append_json_string(encoded, key);
+            encoded.push_back(':');
+            encoded_keys.push_back(std::move(encoded));
+        }
         for (std::size_t ri = 0; ri < s.rows.size(); ++ri) {
             const auto& row = s.rows[ri];
             out.push_back('{');
             for (std::size_t c = 0; c < s.columns.size(); ++c) {
                 if (c) out.push_back(',');
-                detail::append_json_string(out, keys[c]);
-                out.push_back(':');
+                out += encoded_keys[c];
                 if (c < row.size() && !s.is_null_cell(ri, c)) {
                     detail::append_json_string(out, row[c]);
                 } else {
@@ -958,7 +1041,8 @@ inline ScriptResult run_database_script(Database& db,
             QueryOptions qopts;
             qopts.timeout_ms = effective.timeout_ms;  // reuse Database::query's timeout
             qopts.should_cancel = effective.should_cancel;  // ...and its cancellation
-            Result r = db.query(sql, qopts);
+            Result r = effective.parameters
+                ? db.query(sql, *effective.parameters, qopts) : db.query(sql, qopts);
             out.columns = std::move(r.columns);
             out.rows.reserve(r.rows.size());
             out.cell_null.reserve(r.rows.size());
@@ -1009,6 +1093,13 @@ inline void stream_database_script_json(
         if (aborted || s.empty()) return;
         if (!sink(s.data(), s.size())) aborted = true;
     };
+
+    if (options.parameters) {
+        ScriptResult rejected;
+        rejected.parse_error = "Bound queries require buffered JSON execution";
+        emit(script_result_to_json(rejected));
+        return;
+    }
 
     std::vector<std::string> statements;
     std::string split_error;
@@ -1139,6 +1230,8 @@ inline void stream_database_script_json(
                 interrupt_sent = true;
             }
         };
+        std::string rowbuf;
+        rowbuf.reserve(static_cast<std::size_t>(ncol) * 16 + 2);
         for (;;) {
             if (interrupt.poll()) {
                 if (defer_rows && rows > 0) {
@@ -1149,8 +1242,7 @@ inline void stream_database_script_json(
             }
             const StepResult sr = st.step();
             if (sr == StepResult::row) {
-                std::string rowbuf;
-                rowbuf.reserve(static_cast<std::size_t>(ncol) * 16 + 2);
+                rowbuf.clear();
                 if (rows) rowbuf.push_back(',');  // comma between rows
                 rowbuf.push_back('[');
                 for (int c = 0; c < ncol; ++c) {
@@ -1310,6 +1402,13 @@ inline void stream_database_script_ndjson(
         if (!sink(s.data(), s.size())) aborted = true;
     };
 
+    if (options.parameters) {
+        ScriptResult rejected;
+        rejected.parse_error = "Bound queries require buffered JSON execution";
+        emit(script_result_to_jsonl(rejected));
+        return;
+    }
+
     std::vector<std::string> statements;
     std::string split_error;
     if (!collect_statements(script, statements, split_error)) {
@@ -1383,6 +1482,14 @@ inline void stream_database_script_ndjson(
         colnames.reserve(static_cast<std::size_t>(ncol));
         for (int c = 0; c < ncol; ++c) colnames.push_back(st.column_name(c));
         const auto json_keys = detail::unique_json_object_keys(colnames);
+        std::vector<std::string> encoded_keys;
+        encoded_keys.reserve(json_keys.size());
+        for (const auto& key : json_keys) {
+            std::string encoded;
+            detail::append_json_string(encoded, key);
+            encoded.push_back(':');
+            encoded_keys.push_back(std::move(encoded));
+        }
 
         bool failed = false;
         std::size_t rows = 0;
@@ -1398,6 +1505,8 @@ inline void stream_database_script_ndjson(
                 interrupt_sent = true;
             }
         };
+        std::string rowbuf;
+        rowbuf.reserve(static_cast<std::size_t>(ncol) * 24 + 2);
         for (;;) {
             if (interrupt.poll()) {
                 if (defer_rows && rows > 0) {
@@ -1408,13 +1517,11 @@ inline void stream_database_script_ndjson(
             }
             const StepResult sr = st.step();
             if (sr == StepResult::row) {
-                std::string rowbuf;
-                rowbuf.reserve(static_cast<std::size_t>(ncol) * 24 + 2);
+                rowbuf.clear();
                 rowbuf.push_back('{');
                 for (int c = 0; c < ncol; ++c) {
                     if (c) rowbuf.push_back(',');
-                    detail::append_json_string(rowbuf, json_keys[c]);
-                    rowbuf.push_back(':');
+                    rowbuf += encoded_keys[c];
                     if (st.column_is_null(c)) rowbuf += "null";
                     else detail::append_json_string(rowbuf, st.text(c));
                 }

@@ -8,10 +8,12 @@
 #include <xsql/database.hpp>
 #include <xsql/vtable.hpp>
 #include <xsql/cache_registry.hpp>
+#include <xsql/detail/statement_sql.hpp>
 
 #include <sqlite3.h>
 
 #include <chrono>
+#include <climits>
 #include <cctype>
 #include <mutex>
 #include <optional>
@@ -31,11 +33,110 @@ struct WriteCaps {
     std::unordered_set<std::string> writable_columns;
 };
 
+struct StatementInspectionCapture {
+    enum class Failure { none, denied, limit, unknown, exception };
+    const StatementInspectionOptions& options;
+    StatementInspection& result;
+    std::size_t text_bytes = 0;
+    Failure failure = Failure::none;
+
+    static bool same_identifier(const std::string& left, const std::string& right) {
+        if (left.size() != right.size()) return false;
+        for (std::size_t i = 0; i < left.size(); ++i) {
+            auto lower = [](unsigned char c) {
+                return c >= 'A' && c <= 'Z' ? static_cast<unsigned char>(c - 'A' + 'a') : c;
+            };
+            if (lower(static_cast<unsigned char>(left[i])) != lower(static_cast<unsigned char>(right[i]))) return false;
+        }
+        return true;
+    }
+
+    bool allowed(const StatementAccess& access) const {
+        if (!options.policy) return access.kind != StatementAccessKind::unknown;
+        const auto& policy = *options.policy;
+        if (access.kind == StatementAccessKind::function) {
+            for (const auto& name : policy.functions)
+                if (same_identifier(name, access.object)) return true;
+            return false;
+        }
+        for (const auto& table : policy.tables) {
+            if (!same_identifier(table.schema, access.schema) || !same_identifier(table.table, access.object)) continue;
+            switch (access.kind) {
+                case StatementAccessKind::read: if (table.read) return true; break;
+                case StatementAccessKind::insert: if (table.insert) return true; break;
+                case StatementAccessKind::update: if (table.update) return true; break;
+                case StatementAccessKind::delete_: if (table.delete_) return true; break;
+                default: break;
+            }
+        }
+        return false;
+    }
+
+    int authorize(int action, const char* a1, const char* a2, const char* schema, const char* origin) {
+        if (failure != Failure::none) return SQLITE_DENY;
+        if (action == SQLITE_SELECT || action == SQLITE_RECURSIVE) return SQLITE_OK;
+        StatementAccessKind kind = StatementAccessKind::unknown;
+        const char* object = a1;
+        const char* column = nullptr;
+        const char* argument = nullptr;
+        switch (action) {
+            case SQLITE_READ: kind = StatementAccessKind::read; column = a2; break;
+            case SQLITE_INSERT: kind = StatementAccessKind::insert; break;
+            case SQLITE_UPDATE: kind = StatementAccessKind::update; column = a2; break;
+            case SQLITE_DELETE: kind = StatementAccessKind::delete_; break;
+            case SQLITE_FUNCTION: kind = StatementAccessKind::function; object = a2; break;
+            case SQLITE_CREATE_INDEX: case SQLITE_CREATE_TABLE: case SQLITE_CREATE_TEMP_INDEX:
+            case SQLITE_CREATE_TEMP_TABLE: case SQLITE_CREATE_TEMP_TRIGGER: case SQLITE_CREATE_TEMP_VIEW:
+            case SQLITE_CREATE_TRIGGER: case SQLITE_CREATE_VIEW: case SQLITE_DROP_INDEX:
+            case SQLITE_DROP_TABLE: case SQLITE_DROP_TEMP_INDEX: case SQLITE_DROP_TEMP_TABLE:
+            case SQLITE_DROP_TEMP_TRIGGER: case SQLITE_DROP_TEMP_VIEW: case SQLITE_DROP_TRIGGER:
+            case SQLITE_DROP_VIEW: case SQLITE_REINDEX: case SQLITE_ANALYZE:
+            case SQLITE_CREATE_VTABLE: case SQLITE_DROP_VTABLE:
+                kind = StatementAccessKind::schema; argument = a2; break;
+            case SQLITE_ALTER_TABLE:
+                kind = StatementAccessKind::schema; schema = a1; object = a2; break;
+            case SQLITE_PRAGMA: case SQLITE_TRANSACTION: case SQLITE_ATTACH:
+            case SQLITE_DETACH: case SQLITE_SAVEPOINT:
+                kind = StatementAccessKind::control;
+                // Do not copy a filename, pragma value or savepoint payload.
+                if (action != SQLITE_TRANSACTION && action != SQLITE_SAVEPOINT) object = nullptr;
+                break;
+            default: object = nullptr; break;
+        }
+        if (result.accesses.size() >= options.max_events) {
+            failure = Failure::limit;
+            return SQLITE_DENY;
+        }
+        std::size_t remaining = options.max_text_bytes - text_bytes;
+        for (const char* text : {schema, object, column, argument, origin}) {
+            const std::size_t count = text ? std::char_traits<char>::length(text) : 0;
+            if (count > remaining) { failure = Failure::limit; return SQLITE_DENY; }
+            remaining -= count;
+        }
+        StatementAccess access;
+        access.kind = kind;
+        access.sqlite_action = action;
+        access.schema = schema ? schema : "";
+        access.object = object ? object : "";
+        access.column = column ? column : "";
+        access.argument = argument ? argument : "";
+        access.origin = origin ? origin : "";
+        text_bytes = options.max_text_bytes - remaining;
+        result.accesses.push_back(std::move(access));
+        if (action == SQLITE_PRAGMA || !allowed(result.accesses.back())) {
+            failure = kind == StatementAccessKind::unknown ? Failure::unknown : Failure::denied;
+            return SQLITE_DENY;
+        }
+        return SQLITE_OK;
+    }
+};
+
 struct WriteSurfaceRegistry {
     std::mutex mutex;
     std::unordered_map<std::string, WriteCaps> module_caps;
     std::unordered_map<std::string, WriteCaps> table_caps;
     std::string preparing_drop;
+    StatementInspectionCapture* inspection = nullptr;
 };
 
 namespace {
@@ -256,11 +357,16 @@ void destroy_aggregate_fn_wrapper(void* ptr) {
 // capability-scoped error; the column-scoped UPDATE denial additionally names
 // the offending column (which only prepare time knows).
 int write_surface_authorizer_impl(void* pArg, int action, const char* a1,
-                                  const char* a2, const char* db_name) {
+                                  const char* a2, const char* db_name, const char* origin) {
     auto* surfaces = static_cast<WriteSurfaceRegistry*>(pArg);
-    if (!surfaces || !a1) return SQLITE_OK;
+    if (!surfaces) return SQLITE_OK;
 
     std::lock_guard<std::mutex> lock(surfaces->mutex);
+    if (surfaces->inspection) {
+        const int rc = surfaces->inspection->authorize(action, a1, a2, db_name, origin);
+        if (rc != SQLITE_OK) return rc;
+    }
+    if (!a1) return SQLITE_OK;
     const std::string target = write_surface_key(db_name, a1);
     if (action == SQLITE_DROP_VTABLE || action == SQLITE_DROP_TABLE) {
         surfaces->preparing_drop =
@@ -322,10 +428,17 @@ int write_surface_authorizer_impl(void* pArg, int action, const char* a1,
 // refused rather than authorized.
 int write_surface_authorizer(void* pArg, int action, const char* a1,
                              const char* a2, const char* db_name,
-                             const char* /*trigger*/) {
+                             const char* origin) {
     try {
-        return write_surface_authorizer_impl(pArg, action, a1, a2, db_name);
+        return write_surface_authorizer_impl(pArg, action, a1, a2, db_name, origin);
     } catch (...) {
+        try {
+            auto* surfaces = static_cast<WriteSurfaceRegistry*>(pArg);
+            if (surfaces) {
+                std::lock_guard<std::mutex> lock(surfaces->mutex);
+                if (surfaces->inspection) surfaces->inspection->failure = StatementInspectionCapture::Failure::exception;
+            }
+        } catch (...) {}
         return SQLITE_DENY;
     }
 }
@@ -370,8 +483,12 @@ void** AggregateContext::state_ptr() {
 
 void AggregateContext::result_blob(const void* data, size_t len) {
     if (!ctx_) return;
-    sqlite3_result_blob(static_cast<sqlite3_context*>(ctx_), data,
-                        static_cast<int>(len), SQLITE_TRANSIENT);
+    if (len == 0) {
+        sqlite3_result_zeroblob(static_cast<sqlite3_context*>(ctx_), 0);
+        return;
+    }
+    sqlite3_result_blob64(static_cast<sqlite3_context*>(ctx_), data,
+                          static_cast<sqlite3_uint64>(len), SQLITE_TRANSIENT);
 }
 
 void AggregateContext::result_null() {
@@ -422,6 +539,9 @@ Database& Database::operator=(Database&& other) noexcept {
 }
 
 bool Database::open(const char* path) {
+    if (!impl_) {
+        impl_ = std::make_unique<Impl>();
+    }
     close();
     int rc = sqlite3_open(path, &impl_->db);
     if (!is_ok(rc)) {
@@ -473,9 +593,33 @@ bool Database::is_open() const {
     return impl_ && impl_->db != nullptr;
 }
 
+bool Database::register_sqlite_module(const char* name, const sqlite3_module* module,
+                                     void* context, void (*destroy_context)(void*),
+                                     bool insertable, bool deletable,
+                                     std::vector<std::string> writable_columns) {
+    const char* error = !is_open() ? "Database not open"
+        : (!name || !*name) ? "SQLite module name must not be empty"
+        : !module ? "SQLite module must not be null"
+        : !module->xConnect ? "SQLite module requires xConnect" : nullptr;
+    if (error) {
+        if (destroy_context) destroy_context(context);
+        if (impl_) impl_->last_error = error;
+        return false;
+    }
+    if (sqlite3_create_module_v2(sqlite_handle(), name, module, context,
+                               destroy_context) != SQLITE_OK) {
+        // SQLite owns the context even on failure and invokes its destructor.
+        impl_->last_error = sqlite3_errmsg(sqlite_handle());
+        return false;
+    }
+    record_write_surface(name, insertable, deletable, std::move(writable_columns));
+    impl_->last_error.clear();
+    return true;
+}
+
 bool Database::register_table(const VTableDef& def) {
     if (!is_open()) {
-        impl_->last_error = "Database not open";
+        if (impl_) impl_->last_error = "Database not open";
         return false;
     }
     return xsql::register_vtable(*this, def.name.c_str(), &def);
@@ -483,7 +627,7 @@ bool Database::register_table(const VTableDef& def) {
 
 bool Database::register_table(const char* module_name, const VTableDef* def) {
     if (!is_open()) {
-        impl_->last_error = "Database not open";
+        if (impl_) impl_->last_error = "Database not open";
         return false;
     }
     return xsql::register_vtable(*this, module_name, def);
@@ -491,7 +635,7 @@ bool Database::register_table(const char* module_name, const VTableDef* def) {
 
 bool Database::create_table(const char* table_name, const char* module_name) {
     if (!is_open()) {
-        impl_->last_error = "Database not open";
+        if (impl_) impl_->last_error = "Database not open";
         return false;
     }
     if (!xsql::create_vtable(*this, table_name, module_name)) {
@@ -526,7 +670,7 @@ bool Database::register_and_create_table(const VTableDef& def, const char* table
 Status Database::register_function(const char* name, int argc, ScalarFn fn,
                                    FunctionFlags flags) {
     if (!is_open()) {
-        impl_->last_error = "Database not open";
+        if (impl_) impl_->last_error = "Database not open";
         return Status::error;
     }
 
@@ -558,7 +702,7 @@ Status Database::register_function(const char* name, int argc, ScalarFn fn,
 Status Database::register_aggregate(const char* name, int argc,
                                     AggregateStepFn step, AggregateFinalFn final) {
     if (!is_open()) {
-        impl_->last_error = "Database not open";
+        if (impl_) impl_->last_error = "Database not open";
         return Status::error;
     }
 
@@ -597,7 +741,7 @@ Statement Database::prepare_statement(const char* sql) {
     }
     std::string error;
     auto stmt = detail::prepare_statement(native_handle_unsafe(), sql, &error);
-    impl_->last_error = error;
+    if (impl_) impl_->last_error = error;
     return stmt;
 }
 
@@ -612,6 +756,106 @@ bool Database::is_readonly_statement(const char* sql) {
 
 bool Database::is_readonly_statement(const std::string& sql) {
     return is_readonly_statement(sql.c_str());
+}
+
+StatementInspection Database::inspect_statement(const std::string& sql,
+                                                const StatementInspectionOptions& options) {
+    StatementInspection result;
+    if (!is_open()) { result.error = "Database not open"; return result; }
+    if (sql.size() > options.max_sql_bytes || sql.size() > static_cast<std::size_t>(INT_MAX)) {
+        result.error = "Statement inspection SQL byte limit exceeded";
+        return result;
+    }
+    if (options.timeout_ms < 0) { result.error = "Invalid inspection timeout"; return result; }
+
+    QueryTimeoutState budget;
+    budget.started_at = std::chrono::steady_clock::now();
+    budget.timeout_ms = options.timeout_ms;
+    budget.cancel = options.should_cancel ? &options.should_cancel : nullptr;
+    budget.parent = impl_->active_query;
+    struct QueryScope {
+        Impl* impl;
+        QueryTimeoutState* previous;
+        ~QueryScope() { impl->active_query = previous; }
+    } query_scope{impl_.get(), impl_->active_query};
+    impl_->active_query = &budget;
+    auto interrupt_error = [&]() {
+        if (!budget.cancel_error.empty()) return budget.cancel_error;
+        return std::string(budget.timed_out ? "Statement inspection timed out" : "Statement inspection cancelled");
+    };
+    const std::function<bool()> interrupted = [&] { return budget.poll_interrupt(); };
+    if (interrupted()) { result.error = interrupt_error(); return result; }
+    std::vector<std::string> statements;
+    if (!detail::collect_safe_prepared_statement(sql, statements, result.error, &interrupted)) {
+        if (budget.poll_interrupt()) result.error = interrupt_error();
+        return result;
+    }
+    if (interrupted()) { result.error = interrupt_error(); return result; }
+
+    StatementInspectionCapture capture{options, result};
+    struct CaptureScope {
+        WriteSurfaceRegistry& registry;
+        StatementInspectionCapture& capture;
+        std::string previous_drop;
+        std::string previous_denial;
+        bool active = false;
+        CaptureScope(WriteSurfaceRegistry& r, StatementInspectionCapture& c)
+            : registry(r), capture(c), previous_denial(detail::authorizer_denial_message()) {
+            std::lock_guard<std::mutex> lock(registry.mutex);
+            if (registry.inspection) return;
+            previous_drop = std::move(registry.preparing_drop);
+            registry.preparing_drop.clear();
+            registry.inspection = &capture;
+            detail::clear_authorizer_denial();
+            active = true;
+        }
+        ~CaptureScope() {
+            if (!active) return;
+            std::lock_guard<std::mutex> lock(registry.mutex);
+            registry.inspection = nullptr;
+            registry.preparing_drop = std::move(previous_drop);
+            detail::set_authorizer_denial(std::move(previous_denial));
+        }
+    } capture_scope(impl_->write_surfaces, capture);
+    if (!capture_scope.active) { result.error = "Nested statement inspection is not supported"; return result; }
+
+    ScopedProgressHandler progress(impl_->db, 1000, &QueryTimeoutState::progress_callback, &budget);
+    ScopedInterruptChecker checker(interrupted);
+    sqlite3_stmt* raw = nullptr;
+    const char* tail = nullptr;
+    const auto& text = statements.front();
+    const int rc = sqlite3_prepare_v3(impl_->db, text.c_str(), -1,
+                                    0, &raw, &tail);
+    std::unique_ptr<sqlite3_stmt, decltype(&sqlite3_finalize)> statement(raw, sqlite3_finalize);
+    if (rc == SQLITE_OK && statement) result.readonly = sqlite3_stmt_readonly(statement.get()) != 0;
+    const std::string prepare_error = rc == SQLITE_OK ? std::string()
+        : !detail::authorizer_denial_message().empty() ? detail::authorizer_denial_message()
+                                                     : sqlite3_errmsg(impl_->db);
+    const bool whole_statement = tail && detail::skip_prepared_sql_trivia(text,
+        static_cast<std::size_t>(tail - text.c_str())) == text.size();
+    const int final_rc = statement ? sqlite3_finalize(statement.release()) : SQLITE_OK;
+    bool classified_write = false;
+    for (const auto& access : result.accesses) {
+        if (access.kind == StatementAccessKind::insert || access.kind == StatementAccessKind::update ||
+            access.kind == StatementAccessKind::delete_ || access.kind == StatementAccessKind::schema ||
+            access.kind == StatementAccessKind::control) classified_write = true;
+    }
+    if (budget.poll_interrupt()) result.error = interrupt_error();
+    else if (capture.failure == StatementInspectionCapture::Failure::limit)
+        result.error = "Statement inspection event/text limit exceeded";
+    else if (capture.failure == StatementInspectionCapture::Failure::denied)
+        result.error = "Statement inspection access denied";
+    else if (capture.failure == StatementInspectionCapture::Failure::unknown)
+        result.error = "Unknown statement inspection action";
+    else if (capture.failure == StatementInspectionCapture::Failure::exception)
+        result.error = "Statement inspection callback failed";
+    else if (rc != SQLITE_OK) result.error = prepare_error;
+    else if (!raw || !whole_statement || final_rc != SQLITE_OK)
+        result.error = "Statement inspection did not prepare one complete statement";
+    else if (!result.readonly && !classified_write)
+        result.error = "Unclassified non-readonly statement";
+    else result.complete = true;
+    return result;
 }
 
 Result Database::query(const char* sql) {
@@ -902,7 +1146,7 @@ std::string Database::scalar(const std::string& sql) {
 
 Status Database::exec(const char* sql) {
     if (!is_open()) {
-        impl_->last_error = "Database not open";
+        if (impl_) impl_->last_error = "Database not open";
         return Status::error;
     }
 
@@ -937,7 +1181,7 @@ Status Database::exec(const std::string& sql) {
 
 int Database::exec(const char* sql, int (*callback)(void*, int, char**, char**), void* data) {
     if (!is_open()) {
-        impl_->last_error = "Database not open";
+        if (impl_) impl_->last_error = "Database not open";
         return to_sqlite_status(Status::error);
     }
 
@@ -962,7 +1206,7 @@ bool Database::execute_script(const std::string& script,
                               std::vector<StatementResult>& results,
                               std::string& error) {
     bool ok = xsql::execute_script(*this, script, results, error);
-    impl_->last_error = ok ? std::string() : error;
+    if (impl_) impl_->last_error = ok ? std::string() : error;
     return ok;
 }
 
@@ -970,7 +1214,7 @@ bool Database::export_tables(const std::vector<std::string>& tables,
                              const std::string& output_path,
                              std::string& error) {
     bool ok = xsql::export_tables(*this, tables, output_path, error);
-    impl_->last_error = ok ? std::string() : error;
+    if (impl_) impl_->last_error = ok ? std::string() : error;
     return ok;
 }
 

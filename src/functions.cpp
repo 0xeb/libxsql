@@ -11,6 +11,8 @@
 
 #include <sqlite3.h>
 
+#include <limits>
+
 namespace xsql {
 
 int64_t FunctionArg::as_int64() const {
@@ -100,7 +102,12 @@ void FunctionContext::result_double(double val) {
 }
 
 void FunctionContext::result_blob(const void* data, size_t len) {
-    sqlite3_result_blob(static_cast<sqlite3_context*>(ctx_), data, static_cast<int>(len), SQLITE_TRANSIENT);
+    if (len == 0) {
+        sqlite3_result_zeroblob(static_cast<sqlite3_context*>(ctx_), 0);
+        return;
+    }
+    sqlite3_result_blob64(static_cast<sqlite3_context*>(ctx_), data,
+                          static_cast<sqlite3_uint64>(len), SQLITE_TRANSIENT);
 }
 
 void FunctionContext::result_null() {
@@ -108,7 +115,10 @@ void FunctionContext::result_null() {
 }
 
 void FunctionContext::result_error(const std::string& msg) {
-    sqlite3_result_error(static_cast<sqlite3_context*>(ctx_), msg.c_str(), -1);
+    const int n = msg.size() > static_cast<size_t>((std::numeric_limits<int>::max)())
+        ? (std::numeric_limits<int>::max)()
+        : static_cast<int>(msg.size());
+    sqlite3_result_error(static_cast<sqlite3_context*>(ctx_), msg.data(), n);
 }
 
 void FunctionContext::result_error(const char* msg) {

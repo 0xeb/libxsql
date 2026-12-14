@@ -47,6 +47,7 @@
 
 #include <xsql/json.hpp>
 #include <xsql/query_script.hpp>
+#include <xsql/query_parameters.hpp>
 #include <xsql/thinclient/auth_compare.hpp>
 #include <xsql/thinclient/clipboard.hpp>
 
@@ -54,6 +55,7 @@
 #include <array>
 #include <atomic>
 #include <cctype>
+#include <cmath>
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
@@ -243,6 +245,28 @@ struct http_query_server_config {
     /// aggregate initializers.
     using cancel_fn_t = std::function<void()>;
     cancel_fn_t cancel_fn;
+
+    /// Opt in only if script_executor forwards ScriptOptions.parameters to the
+    /// prepared-query overload. Incapable executors reject bound requests.
+    /// Appended to preserve positional aggregate initializers.
+    bool bound_parameters = false;
+    bool expected_source = false;
+
+    /// Optional buffered-only recovery. The factory runs after parsing options
+    /// and before execution, so it can preown bounded body/header storage. Its
+    /// per-request callback sees the SAME result owner if execution, formatting
+    /// or response construction throws. The message is borrowed for that call.
+    /// Return true after preparing a response to suppress the generic 500;
+    /// false or a thrown exception falls back to ordinary error handling.
+    /// Neither callback implies allocation-free formatting or network delivery.
+    /// Factory arguments are borrowed; capture owned copies needed in recovery.
+    /// Appended to preserve positional aggregate initializers.
+    using buffered_response_recovery_t = std::function<bool(
+        const xsql::ScriptResult&, const char*, httplib::Response&)>;
+    using buffered_response_recovery_factory_t = std::function<
+        buffered_response_recovery_t(const std::string&, const xsql::ScriptOptions&,
+                                     const std::string& format, httplib::Response&)>;
+    buffered_response_recovery_factory_t prepare_buffered_response_recovery;
 };
 
 // ============================================================================
@@ -348,7 +372,8 @@ public:
      * @return Actual port used, or -1 on failure.
      */
     int start() {
-        if (running_.load()) return port_;
+        std::lock_guard<std::mutex> lifecycle_lock(stop_mutex_);
+        if (running_.load()) return port_.load();
 
         // A fixed (non-zero) port binds exactly that port with the fixed-port
         // socket profile: POSIX SO_REUSEADDR (fast restart out of our own
@@ -431,6 +456,9 @@ public:
         drain_pending_commands("HTTP server stopped");
 
         std::lock_guard<std::mutex> teardown_lock(stop_mutex_);
+        running_.store(false);
+        queue_cv_.notify_all();
+        drain_pending_commands("HTTP server stopped");
         if (svr_ && svr_->is_running()) {
             svr_->stop();
         }
@@ -438,11 +466,11 @@ public:
             server_thread_.join();
         }
         svr_.reset();
-        port_ = 0;  // no stale endpoint after stop; next start() assigns a fresh one
+        port_.store(0);  // no stale endpoint after stop; next start() assigns a fresh one
     }
 
     bool is_running() const { return running_.load(); }
-    int port() const { return port_; }
+    int port() const { return port_.load(); }
 
     /**
      * Base URL of the listening socket: the bind address as configured (IPv6
@@ -523,7 +551,7 @@ private:
         if (config_.extra_routes) config_.extra_routes(*svr);
 
         svr_ = std::move(svr);
-        port_ = bound;
+        port_.store(bound);
         // Admit queries BEFORE the accept loop can answer anything: a client
         // that sees GET /status succeed must never have its next /query
         // refused with 503 "Server not running". (running_ used to be set only
@@ -552,10 +580,10 @@ private:
             svr_->stop();
             if (server_thread_.joinable()) server_thread_.join();
             svr_.reset();
-            port_ = 0;
+            port_.store(0);
             return kBoundButNotServing;
         }
-        return port_;
+        return port_.load();
     }
 
     // ========================================================================
@@ -581,6 +609,7 @@ private:
         // is still QUEUED does not abort it — only actually-running queries
         // observe a cancel (matching the libxsql-py per-request model).
         std::shared_ptr<std::atomic<std::uint64_t>> cancel_epoch_cell;
+        std::exception_ptr thrown;
         int http_status = 200;
         command_state state = command_state::queued;
         std::mutex done_mutex;
@@ -595,6 +624,7 @@ private:
     struct queued_script_result {
         int http_status = 200;
         xsql::ScriptResult script;
+        std::exception_ptr thrown;
     };
 
     static xsql::ScriptResult make_error_script_result(const std::string& msg) {
@@ -760,7 +790,7 @@ private:
             case admit_result::ok:
                 break;
         }
-        return {cmd->http_status, std::move(cmd->script_result)};
+        return {cmd->http_status, std::move(cmd->script_result), cmd->thrown};
     }
 
     bool process_one_command_internal(std::chrono::milliseconds timeout) {
@@ -832,14 +862,13 @@ private:
             }
         } catch (const std::exception& e) {
             if (cmd->use_executor) {
-                cmd->script_result = make_error_script_result(e.what());
+                cmd->thrown = std::current_exception();
             } else {
                 cmd->result = xsql::json{{"success", false}, {"error", e.what()}}.dump();
             }
         } catch (...) {
             if (cmd->use_executor) {
-                cmd->script_result =
-                    make_error_script_result("Unhandled query exception");
+                cmd->thrown = std::current_exception();
             } else {
                 cmd->result = xsql::json{
                     {"success", false},
@@ -974,6 +1003,28 @@ private:
                 return;
             }
 
+            // Keep original buffered custody through the catch, including an
+            // allocating/throwing generic fallback. Destroy the result before
+            // its recovery closure (which may own preprepared fallback storage).
+            std::unique_lock<std::timed_mutex> serialize_lock(serialize_mutex_, std::defer_lock);
+            struct PendingGuard {
+                std::atomic<size_t>* counter;
+                bool engaged = false;
+                explicit PendingGuard(std::atomic<size_t>* c, bool e = false)
+                    : counter(c), engaged(e) {}
+                PendingGuard(const PendingGuard&) = delete;
+                PendingGuard& operator=(const PendingGuard&) = delete;
+                ~PendingGuard() {
+                    if (engaged) counter->fetch_sub(1, std::memory_order_acq_rel);
+                }
+            } pending_guard{&serialize_pending_};
+            http_query_server_config::buffered_response_recovery_t recovery;
+            xsql::ScriptResult script;
+            auto try_recover = [&](const char* message) noexcept {
+                if (!recovery) return false;
+                try { return recovery(script, message, res); }
+                catch (...) { return false; }
+            };
             try {
                 // Serialize concurrent requests for non-queue executors that
                 // aren't concurrency-safe (REPL/background/plugin servers).
@@ -984,14 +1035,6 @@ private:
                 // `now_pending > max_q` rejects exactly when the queue path's
                 // `pending + processing >= max_queue` does. Limits: max_queue ->
                 // 503, queue_admission_timeout_ms -> 408.
-                std::unique_lock<std::timed_mutex> serialize_lock(serialize_mutex_, std::defer_lock);
-                struct PendingGuard {
-                    std::atomic<size_t>* counter;
-                    bool engaged = false;
-                    ~PendingGuard() {
-                        if (engaged) counter->fetch_sub(1, std::memory_order_acq_rel);
-                    }
-                } pending_guard{&serialize_pending_};
                 if (config_.serialize_requests && !config_.use_queue) {
                     const size_t max_q = config_.max_queue_fn ? config_.max_queue_fn()
                                                               : config_.max_queue;
@@ -1059,6 +1102,8 @@ private:
                 // valid JSON-with-sql, otherwise treat the body as raw SQL. Query
                 // params still apply and either source enabling a flag wins.
                 std::string sql_text = req.body;
+                std::optional<std::vector<xsql::QueryParam>> parameters;
+                std::optional<std::string> expected_source;
                 bool json_continue_on_error = false;
                 bool json_include_sql = false;
                 {
@@ -1074,6 +1119,48 @@ private:
                                              body["sql"].is_string();
                         if (has_sql) {
                             sql_text = body["sql"].get<std::string>();
+                            if (body.contains("params") || body.contains("protocol") || body.contains("expected_source")) {
+                                auto reject = [&](int status, const char* code, const std::string& message) {
+                                    res.status = status;
+                                    res.set_content(xsql::json{{"success", false}, {"code", code},
+                                        {"error", message}}.dump(), "application/json");
+                                };
+                                if (!body.contains("protocol") || body["protocol"] != xsql::bound_query_protocol ||
+                                    !body.contains("params")) {
+                                    reject(400, "invalid_query_request", "Require supported protocol and params"); return;
+                                }
+                                for (auto field = body.begin(); field != body.end(); ++field) {
+                                    const auto& key = field.key();
+                                    if (key != "protocol" && key != "sql" && key != "params" &&
+                                        key != "expected_source" && key != "include_sql" && key != "continue_on_error") {
+                                        reject(400, "invalid_query_request", "Unknown bound-query request field"); return;
+                                    }
+                                }
+                                if (!config_.bound_parameters || !config_.script_executor) {
+                                    reject(422, "binding_not_supported", "Executor does not support bound queries"); return;
+                                }
+                                if (format != "json" || req.has_header("X-XSQL-Stream")) {
+                                    reject(400, "invalid_query_request", "Bound queries require buffered JSON"); return;
+                                }
+                                std::vector<std::string> statements;
+                                std::string split_error;
+                                if (!xsql::detail::collect_safe_prepared_statement(sql_text, statements, split_error)) {
+                                    reject(400, "invalid_query_request", split_error); return;
+                                }
+                                try { parameters = xsql::decode_query_parameters(body["params"]); }
+                                catch (const std::invalid_argument& error) {
+                                    reject(400, "invalid_query_request", error.what()); return;
+                                }
+                                if (body.contains("expected_source")) {
+                                    if (!config_.expected_source) {
+                                        reject(422, "context_not_supported", "Executor does not support expected source context"); return;
+                                    }
+                                    if (!body["expected_source"].is_string() || body["expected_source"].get<std::string>().empty()) {
+                                        reject(400, "invalid_query_request", "Expected source must be a nonempty opaque string"); return;
+                                    }
+                                    expected_source = body["expected_source"].get<std::string>();
+                                }
+                            }
                             auto read_flag = [&body](const char* key) -> bool {
                                 if (!body.contains(key)) return false;
                                 const auto& v = body[key];
@@ -1126,6 +1213,8 @@ private:
                     }
                     if (json_continue_on_error) opts.continue_on_error = true;
                     if (json_include_sql) opts.include_sql = true;
+                    opts.parameters = parameters;
+                    opts.expected_source = expected_source;
                     // Optional per-request timeout override: `X-XSQL-Timeout: <ms>`
                     // (0 = explicitly no limit). Left at ScriptOptions's own
                     // default (0) when absent -- a tool with its own
@@ -1174,7 +1263,7 @@ private:
                 // streaming_executor, only outside queue mode, only when the
                 // client opts in via X-XSQL-Stream. Everyone else falls
                 // through to the materialized dispatch below unchanged.
-                if (config_.streaming_executor && !config_.use_queue) {
+                if (!parameters && config_.streaming_executor && !config_.use_queue) {
                     const std::string stream_hdr = req.has_header("X-XSQL-Stream")
                         ? req.get_header_value("X-XSQL-Stream") : std::string();
                     const bool stream_ndjson = (stream_hdr == "ndjson");
@@ -1230,9 +1319,12 @@ private:
                         // when the provider's last copy is destroyed).
                         auto shared_lock = std::make_shared<std::unique_lock<std::timed_mutex>>(
                             std::move(serialize_lock));
+                        auto shared_pending = std::make_shared<PendingGuard>(
+                            &serialize_pending_, pending_guard.engaged);
+                        pending_guard.engaged = false;
                         res.set_chunked_content_provider(
                             stream_ndjson ? "application/x-ndjson" : "application/json",
-                            [executor, sql_copy, opts, stream_ndjson, shared_lock]
+                            [executor, sql_copy, opts, stream_ndjson, shared_lock, shared_pending]
                             (size_t, httplib::DataSink& sink) {
                                 // See StreamWriteCoalescer's doc comment: the
                                 // executor emits one call per row, which would
@@ -1243,9 +1335,22 @@ private:
                                 auto out = [&coalescer](const char* d, std::size_t n) {
                                     return coalescer.write(d, n);
                                 };
-                                executor(sql_copy, opts, stream_ndjson, out);
-                                coalescer.flush();
-                                sink.done();
+                                struct StreamEndGuard {
+                                    StreamWriteCoalescer& coalescer;
+                                    httplib::DataSink& sink;
+                                    bool completed = false;
+                                    ~StreamEndGuard() {
+                                        if (!completed) return;
+                                        try { coalescer.flush(); } catch (...) {}
+                                        try { sink.done(); } catch (...) {}
+                                    }
+                                } end_guard{coalescer, sink};
+                                try {
+                                    executor(sql_copy, opts, stream_ndjson, out);
+                                    end_guard.completed = true;
+                                } catch (...) {
+                                    return false;
+                                }
                                 return true;
                             });
                         return;
@@ -1259,26 +1364,55 @@ private:
                     // the executor runs on the queue-processing thread.
                     xsql::ScriptOptions opts;
                     auto cancel_cell = parse_opts(opts);
-                    xsql::ScriptResult script;
+                    if (parameters && opts.continue_on_error) {
+                        res.status = 400;
+                        res.set_content(xsql::json{{"success", false}, {"code", "invalid_query_request"},
+                            {"error", "continue_on_error is not supported for bound queries"}}.dump(), "application/json");
+                        return;
+                    }
+                    // Prepare the canonical member before any effect. A guarded
+                    // response can avoid a second owned JSON tree after execution.
+                    const std::string protocol_member = parameters
+                        ? std::string(",\"request_protocol\":\"") + xsql::bound_query_protocol + "\""
+                        : std::string();
+                    if (config_.prepare_buffered_response_recovery)
+                        recovery = config_.prepare_buffered_response_recovery(sql_text, opts, format, res);
+                    bool admitted = true;
                     if (config_.use_queue) {
                         auto queued =
                             queue_and_wait_script(sql_text, opts, cancel_cell);
+                        if (queued.thrown) std::rethrow_exception(queued.thrown);
                         res.status = queued.http_status;
+                        admitted = (queued.http_status == 200);
                         script = std::move(queued.script);
                     } else {
                         cancel_cell->store(cancel_epoch_.load());
                         script = config_.script_executor(sql_text, opts);
                     }
+                    if (parameters && admitted) {
+                        bool finite = std::isfinite(script.elapsed_ms_total);
+                        for (const auto& statement : script.results)
+                            finite = finite && std::isfinite(statement.elapsed_ms);
+                        if (!finite)
+                            throw std::invalid_argument("Bound query result has non-finite elapsed time");
+                    }
                     set_formatted(res, script, format, opts.include_sql);
+                    if (parameters && admitted) {
+                        if (res.body.empty() || res.body.back() != '}')
+                            throw std::runtime_error("Bound query formatter produced invalid JSON envelope");
+                        res.body.insert(res.body.size() - 1, protocol_member);
+                    }
                 } else if (config_.statement_executor) {
                     // Preferred path: the server owns option parsing + run_script
                     // + formatting, straight from the ScriptResult (no round-trip).
                     xsql::ScriptOptions opts;
                     auto cancel_cell = parse_opts(opts);
-                    xsql::ScriptResult script;
+                    if (config_.prepare_buffered_response_recovery)
+                        recovery = config_.prepare_buffered_response_recovery(sql_text, opts, format, res);
                     if (config_.use_queue) {
                         auto queued =
                             queue_and_wait_script(sql_text, opts, cancel_cell);
+                        if (queued.thrown) std::rethrow_exception(queued.thrown);
                         res.status = queued.http_status;
                         script = std::move(queued.script);
                     } else {
@@ -1312,11 +1446,13 @@ private:
                     return;
                 }
             } catch (const std::exception& e) {
+                if (try_recover(e.what())) return;
                 res.status = 500;
                 res.set_content(
                     xsql::json{{"success", false}, {"error", e.what()}}.dump(),
                     "application/json");
             } catch (...) {
+                if (try_recover("Unhandled query exception")) return;
                 res.status = 500;
                 res.set_content(
                     xsql::json{{"success", false}, {"error", "Unhandled query exception"}}.dump(),
@@ -1339,6 +1475,9 @@ private:
                     auto extra = config_.status_fn();
                     status.merge_patch(extra);
                 }
+                status["query_protocols"] = xsql::json::array();
+                if (config_.bound_parameters && config_.script_executor)
+                    status["query_protocols"].push_back(xsql::bound_query_protocol);
                 res.set_content(status.dump(), "application/json");
             } catch (const std::exception& e) {
                 res.status = 500;
@@ -1483,7 +1622,7 @@ private:
     // run through run_database_script receive the predicate and can cancel
     // mid-statement.
     std::atomic<std::uint64_t> cancel_epoch_{0};
-    int port_{0};
+    std::atomic<int> port_{0};
 
     std::function<bool()> interrupt_check_;
 
@@ -1510,6 +1649,7 @@ inline std::string format_http_info(const std::string& tool,
                                     const std::string& bind_addr,
                                     const std::string& stop_hint = "Press Ctrl+C to stop and return to REPL.",
                                     bool cancel_supported = true) {
+    (void)tool;
     std::ostringstream ss;
     const std::string rendered_host = format_url_host(bind_addr);
     ss << "HTTP server started on port " << port << "\n";
@@ -1574,6 +1714,7 @@ inline std::string format_http_status(int port, bool running) {
 // no-thinclient build).
 namespace httplib {
 class Server;
+struct Response;
 }  // namespace httplib
 
 namespace xsql::thinclient {
@@ -1608,6 +1749,22 @@ struct http_query_server_config {
     bool serialize_requests = false;
     bool status_requires_auth = true;
     std::size_t max_request_body_bytes = 64ull * 1024 * 1024;
+    using stream_sink_t = std::function<bool(const char* data, std::size_t len)>;
+    using streaming_executor_t = std::function<void(
+        const std::string& script, const xsql::ScriptOptions& opts,
+        bool ndjson, const stream_sink_t& sink)>;
+    streaming_executor_t streaming_executor;
+    std::size_t keep_alive_max_count = 1000;
+    using cancel_fn_t = std::function<void()>;
+    cancel_fn_t cancel_fn;
+    bool bound_parameters = false;
+    bool expected_source = false;
+    using buffered_response_recovery_t = std::function<bool(
+        const xsql::ScriptResult&, const char*, httplib::Response&)>;
+    using buffered_response_recovery_factory_t = std::function<
+        buffered_response_recovery_t(const std::string&, const xsql::ScriptOptions&,
+                                     const std::string& format, httplib::Response&)>;
+    buffered_response_recovery_factory_t prepare_buffered_response_recovery;
 };
 
 class http_query_server {

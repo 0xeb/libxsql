@@ -620,9 +620,10 @@ inline std::string strip_optional_quotes(const std::string& text) {
 
 inline bool parse_int_value(const std::string& text, int& value) {
     try {
+        const std::string trimmed = trim_copy(text);
         std::size_t consumed = 0;
-        const long long parsed = std::stoll(trim_copy(text), &consumed, 10);
-        if (consumed != trim_copy(text).size()) {
+        const long long parsed = std::stoll(trimmed, &consumed, 10);
+        if (consumed != trimmed.size()) {
             return false;
         }
         if (parsed < (std::numeric_limits<int>::min)() ||
