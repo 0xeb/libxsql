@@ -49,7 +49,7 @@
 #include <xsql/query_script.hpp>
 #include <xsql/query_parameters.hpp>
 #include <xsql/thinclient/auth_compare.hpp>
-#include <xsql/thinclient/clipboard.hpp>
+#include <xsql/thinclient/url_host.hpp>
 
 #include <algorithm>
 #include <array>

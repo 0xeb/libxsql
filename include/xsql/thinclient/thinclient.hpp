@@ -17,4 +17,5 @@
 #include <xsql/thinclient/cli.hpp>
 #include <xsql/thinclient/server.hpp>
 #include <xsql/thinclient/client.hpp>
+#include <xsql/thinclient/url_host.hpp>
 #include <xsql/thinclient/clipboard.hpp>
