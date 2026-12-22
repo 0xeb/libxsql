@@ -5752,8 +5752,18 @@ inline int generator_vtab_best_index(sqlite3_vtab* pVtab, sqlite3_index_info* pI
             estimated_rows = def->estimate_rows_fn();
         }
         pInfo->idxNum = FILTER_NONE;
-        pInfo->estimatedCost = static_cast<double>(estimated_rows);
-        pInfo->estimatedRows = estimated_rows;
+        if (!def->full_scan_error.empty()) {
+            // The table refuses a full scan, so this plan can only fail: priced
+            // like a missing required constraint, SQLite picks it last and a join
+            // feeds the table its constraint from another table. Alone in a query
+            // it is still the only plan and the refusal stands. (Same pricing as
+            // libxsql-c, libxsql-rs and libxsql-py.)
+            pInfo->estimatedCost = 1e9;
+            pInfo->estimatedRows = 1;
+        } else {
+            pInfo->estimatedCost = static_cast<double>(estimated_rows);
+            pInfo->estimatedRows = estimated_rows;
+        }
         // Full-scan plan: carry colUsed to xFilter via idxStr (mirrors
         // projection_cache_builder_fn) so a projection-aware generator can skip
         // expensive unused columns. Only the FILTER_NONE plan reaches xFilter's
